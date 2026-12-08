@@ -25,6 +25,7 @@
 | Day | Downloads |
 | --- | --: |
 | Today | 0 |
+| 7 Dec 2026 | 0 |
 | 6 Dec 2026 | 0 |
 | 5 Dec 2026 | 0 |
 | 4 Dec 2026 | 0 |
@@ -53,7 +54,6 @@
 | 11 Nov 2026 | 0 |
 | 10 Nov 2026 | 0 |
 | 9 Nov 2026 | 0 |
-| 8 Nov 2026 | 0 |
 
 Every day since 29 Oct 2026: [downloads.csv](data/downloads.csv).
 
@@ -73,4 +73,4 @@ Every day since 29 Oct 2026: [downloads.csv](data/downloads.csv).
 
 </details>
 
-<sub>Updated 7 Dec 2026, 00:41 UTC by [Download stats](https://github.com/nopevbf/oyenza-studio-ex/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
+<sub>Updated 8 Dec 2026, 08:37 UTC by [Download stats](https://github.com/nopevbf/oyenza-studio-ex/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
