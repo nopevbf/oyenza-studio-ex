@@ -1,6 +1,6 @@
 {
   "repo": "nopevbf/oyenza-studio-ex",
-  "checked_at": "2026-12-13T03:19:36Z",
+  "checked_at": "2026-12-14T08:18:37Z",
   "since": "2026-10-28",
   "downloads": 38,
   "github_count": 38,
@@ -324,6 +324,10 @@
     },
     {
       "date": "2026-12-13",
+      "downloads": 0
+    },
+    {
+      "date": "2026-12-14",
       "downloads": 0
     }
   ]
