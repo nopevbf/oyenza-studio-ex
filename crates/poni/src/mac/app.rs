@@ -551,6 +551,8 @@ pub struct App {
     rec_port: Option<services::recorder::Port>,
     /// When the island next asks whether the recorder still runs (mono seconds).
     rec_alive_at: f64,
+    /// Last unix second evaluated by `calendar_tick` (throttles to <= 1/s).
+    last_calendar_unix: Option<i64>,
 }
 
 impl App {
@@ -674,6 +676,7 @@ impl App {
             was_floating: false,
             rec_port: None,
             rec_alive_at: 0.0,
+            last_calendar_unix: None,
         }
     }
 
@@ -912,7 +915,8 @@ impl App {
         if let poni_core::pomodoro::RunState::Running { ends_at } = self.st.pomodoro.run {
             consider(ends_at + 0.005);
         }
-        if let Some(t) = activities::next_wake(&self.mode, &self.st) {
+        let watched = activities::should_wake_activities(!hidden, self.away.0, self.away.1, &self.mode, self.st.settings.theme);
+        if let Some(t) = activities::next_wake(&self.mode, &self.st).filter(|_| watched) {
             consider(t);
         }
         if let Mode::Expanded(p) = self.mode {
@@ -1000,6 +1004,9 @@ impl App {
             if !history && !self.sysmon_on {
                 self.st.system.clear();
             }
+        }
+        if before.calendar_remind_min != self.st.settings.calendar_remind_min {
+            self.last_calendar_unix = None;
         }
         // Prayer times: off stops it at once; a new place, or following the location again.
         if before.addon_on(PRAYER_TIMES.id) && !self.st.settings.addon_on(PRAYER_TIMES.id) {
@@ -1974,12 +1981,16 @@ impl App {
     }
 
     fn calendar_tick(&mut self) {
-        if self.st.settings.calendar_remind_min == 0 {
+        let now_unix = self.st.unix;
+        if self.st.settings.calendar_remind_min == 0
+            || self.st.oyenza.agenda.is_none()
+            || self.last_calendar_unix == Some(now_unix)
+        {
             return;
         }
+        self.last_calendar_unix = Some(now_unix);
         let today = self.st.local.day_key();
         let local_sec = self.st.local.hour as i64 * 3600 + self.st.local.minute as i64 * 60 + self.st.local.second as i64;
-        let now_unix = self.st.unix;
 
         let mut chime_at = None;
         let mut started_event = None;
@@ -3062,6 +3073,7 @@ impl App {
                 o.agenda = Some(day);
                 o.agenda_unix = Some(self.st.unix);
                 o.agenda_state = crate::state::AgendaState::Ready;
+                self.last_calendar_unix = None;
             }
             OyenzaEvent::DayUnavailable => {
                 self.st.oyenza.agenda = None;

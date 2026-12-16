@@ -114,8 +114,11 @@ pub fn build_wifi_conn_event(ssid: String, connected: bool, now: f64) -> ConnEve
 
 /// Determine if an audio endpoint represents a Bluetooth audio device (headphones, earbuds, speaker, etc.).
 pub fn is_bluetooth_audio_endpoint(id: &str, name: &str) -> bool {
-    let id_upper = id.to_uppercase();
-    if id_upper.contains("BTHENUM") || id_upper.contains("BTHHFENUM") || id_upper.contains("BLUETOOTH") {
+    let id_bytes = id.as_bytes();
+    if contains_ascii_ci(id_bytes, b"BTHENUM")
+        || contains_ascii_ci(id_bytes, b"BTHHFENUM")
+        || contains_ascii_ci(id_bytes, b"BLUETOOTH")
+    {
         return true;
     }
     let name_lower = name.to_lowercase();
@@ -134,6 +137,56 @@ pub fn is_bluetooth_audio_endpoint(id: &str, name: &str) -> bool {
     false
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn starts_with_utf16_ascii_ci(haystack: &[u16], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack[..prefix.len()]
+            .iter()
+            .zip(prefix.iter())
+            .all(|(&a, &b)| a <= 0x7F && (a as u8).eq_ignore_ascii_case(&b))
+}
+
+/// Checks whether a PnP instance ID or device interface symbolic link (UTF-16)
+/// belongs to a Bluetooth enumerator (`BTHENUM` / `BTHLE`).
+pub fn is_bt_pnp_instance_id(utf16: &[u16]) -> bool {
+    let len = utf16.iter().position(|&c| c == 0).unwrap_or(utf16.len());
+    let mut s = &utf16[..len];
+    if s.len() >= 4
+        && s[0] == b'\\' as u16
+        && s[1] == b'\\' as u16
+        && s[2] == b'?' as u16
+        && s[3] == b'\\' as u16
+    {
+        s = &s[4..];
+    }
+    starts_with_utf16_ascii_ci(s, b"BTHENUM") || starts_with_utf16_ascii_ci(s, b"BTHLE")
+}
+
+/// Computes the worker wait timeout for `BluetoothPnpWatcher`.
+/// Returns `None` (`INFINITE` wait, 0 wake-ups/s) at rest when no Bluetooth device is
+/// connected or when the user is away / battery saver is active.
+pub fn bt_pnp_poll_timeout(
+    has_connected: bool,
+    away_or_saver: bool,
+    event_driven: bool,
+) -> Option<std::time::Duration> {
+    if away_or_saver {
+        return None;
+    }
+    if event_driven {
+        has_connected.then_some(std::time::Duration::from_secs(60))
+    } else {
+        Some(std::time::Duration::from_secs(5))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows Implementation
 // ---------------------------------------------------------------------------
@@ -141,16 +194,26 @@ pub fn is_bluetooth_audio_endpoint(id: &str, name: &str) -> bool {
 #[cfg(windows)]
 mod win_imp {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         BOOLEAN, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, HANDLE, NO_ERROR, WIN32_ERROR,
     };
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW,
-        CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_FLAGS, CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CR_SUCCESS,
+        CM_Locate_DevNodeW, CM_Register_Notification, CM_Unregister_Notification,
+        CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_LOCATE_DEVNODE_FLAGS,
+        CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINSTANCEENUMERATED,
+        CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED, CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED,
+        CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL,
+        CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
+        CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES, CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES,
+        CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CR_SUCCESS,
+        HCMNOTIFICATION,
     };
     use windows::Win32::Devices::Properties::{
         DEVPKEY_Device_FriendlyName, DEVPKEY_NAME, DEVPROPKEY, DEVPROPTYPE,
@@ -170,95 +233,264 @@ mod win_imp {
         pid: 2,
     };
 
-    enum Msg {
+    pub(crate) enum Msg {
         Changed,
+        RestChanged,
         Stop,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CoalesceOutcome {
+        Ready,
+        Stop,
+    }
+
+    pub(crate) fn wait_coalesced(rx: &Receiver<Msg>, settle: Duration) -> CoalesceOutcome {
+        let deadline = Instant::now() + settle;
+        loop {
+            while let Ok(m) = rx.try_recv() {
+                if matches!(m, Msg::Stop) {
+                    return CoalesceOutcome::Stop;
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return CoalesceOutcome::Ready;
+            }
+            match rx.recv_timeout(rem) {
+                Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return CoalesceOutcome::Stop,
+                Ok(Msg::Changed | Msg::RestChanged) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return CoalesceOutcome::Ready,
+            }
+        }
+    }
+
     pub struct BluetoothPnpWatcher {
+        notify: Option<HCMNOTIFICATION>,
+        callback_ctx: *mut core::ffi::c_void,
         tx: Sender<Msg>,
+        rest: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
+
+    unsafe impl Send for BluetoothPnpWatcher {}
+    unsafe impl Sync for BluetoothPnpWatcher {}
 
     impl BluetoothPnpWatcher {
         pub fn start(sink: EventSink) -> Result<Self, String> {
             let (tx, rx) = mpsc::channel();
+            let rest = Arc::new(AtomicBool::new(false));
+            let tx_cb = tx.clone();
+            let callback_ctx = Box::into_raw(Box::new(tx_cb)) as *mut core::ffi::c_void;
+
+            let notify = register_bt_pnp_notification(callback_ctx);
+            let event_driven = notify.is_some();
+            if event_driven {
+                crate::pinfo!("bluetooth-pnp: using event-driven CM_Register_Notification");
+            } else {
+                crate::pwarn!("bluetooth-pnp: CM_Register_Notification unavailable, falling back to 5s poll");
+            }
+
+            let rest_clone = Arc::clone(&rest);
             let thread = std::thread::Builder::new()
                 .name("poni-bt-pnp".into())
-                .spawn(move || worker_bluetooth_pnp(rx, sink))
-                .map_err(|e| format!("bluetooth pnp thread spawn failed: {e}"))?;
-            Ok(Self { tx, thread: Some(thread) })
+                .spawn(move || worker_bluetooth_pnp(rx, sink, rest_clone, event_driven))
+                .map_err(|e| {
+                    if let Some(h) = notify {
+                        unsafe {
+                            let _ = CM_Unregister_Notification(h);
+                        }
+                    }
+                    unsafe {
+                        drop(Box::from_raw(callback_ctx as *mut Sender<Msg>));
+                    }
+                    format!("bluetooth pnp thread spawn failed: {e}")
+                })?;
+            Ok(Self { notify, callback_ctx, tx, rest, thread: Some(thread) })
+        }
+
+        pub fn set_rest(&self, away_or_saver: bool) {
+            if self.rest.swap(away_or_saver, Ordering::Relaxed) != away_or_saver {
+                let _ = self.tx.send(Msg::RestChanged);
+            }
         }
     }
 
     impl Drop for BluetoothPnpWatcher {
         fn drop(&mut self) {
+            if let Some(h) = self.notify.take() {
+                unsafe {
+                    let _ = CM_Unregister_Notification(h);
+                }
+            }
             let _ = self.tx.send(Msg::Stop);
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
+            if !self.callback_ctx.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.callback_ctx as *mut Sender<Msg>));
+                }
+                self.callback_ctx = std::ptr::null_mut();
+            }
         }
     }
 
-    fn worker_bluetooth_pnp(rx: Receiver<Msg>, sink: EventSink) {
+    fn register_bt_pnp_notification(ctx: *const core::ffi::c_void) -> Option<HCMNOTIFICATION> {
+        let mut filter_inst = CM_NOTIFY_FILTER {
+            cbSize: std::mem::size_of::<CM_NOTIFY_FILTER>() as u32,
+            Flags: CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES,
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE,
+            ..Default::default()
+        };
+        let mut handle = HCMNOTIFICATION::default();
+        let rc = unsafe {
+            CM_Register_Notification(&filter_inst, Some(ctx), Some(cm_notify_callback), &mut handle)
+        };
+        if rc == CR_SUCCESS && !handle.is_invalid() {
+            return Some(handle);
+        }
+
+        filter_inst = CM_NOTIFY_FILTER {
+            cbSize: std::mem::size_of::<CM_NOTIFY_FILTER>() as u32,
+            Flags: CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES,
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            ..Default::default()
+        };
+        let mut handle_iface = HCMNOTIFICATION::default();
+        let rc2 = unsafe {
+            CM_Register_Notification(&filter_inst, Some(ctx), Some(cm_notify_callback), &mut handle_iface)
+        };
+        if rc2 == CR_SUCCESS && !handle_iface.is_invalid() {
+            return Some(handle_iface);
+        }
+        None
+    }
+
+    unsafe extern "system" fn cm_notify_callback(
+        _hnotify: HCMNOTIFICATION,
+        context: *const core::ffi::c_void,
+        action: CM_NOTIFY_ACTION,
+        eventdata: *const CM_NOTIFY_EVENT_DATA,
+        eventdatasize: u32,
+    ) -> u32 {
+        if context.is_null() || eventdata.is_null() {
+            return 0;
+        }
+        let relevant = action == CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED
+            || action == CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED
+            || action == CM_NOTIFY_ACTION_DEVICEINSTANCEENUMERATED
+            || action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL
+            || action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL
+            || action == CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE;
+        if !relevant {
+            return 0;
+        }
+        let total = eventdatasize as usize;
+        let header_u = core::mem::offset_of!(CM_NOTIFY_EVENT_DATA, u);
+        if total <= header_u {
+            return 0;
+        }
+        let data = &*eventdata;
+        let (str_ptr, byte_offset) = if data.FilterType == CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE {
+            (data.u.DeviceInstance.InstanceId.as_ptr(), header_u)
+        } else if data.FilterType == CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE {
+            let sym_off = header_u + core::mem::size_of::<windows::core::GUID>();
+            (data.u.DeviceInterface.SymbolicLink.as_ptr(), sym_off)
+        } else {
+            return 0;
+        };
+        if total <= byte_offset {
+            return 0;
+        }
+        let max_u16 = (total - byte_offset) / 2;
+        if max_u16 == 0 {
+            return 0;
+        }
+        let slice = core::slice::from_raw_parts(str_ptr, max_u16);
+        if is_bt_pnp_instance_id(slice) {
+            let tx = &*(context as *const Sender<Msg>);
+            let _ = tx.send(Msg::Changed);
+        }
+        0
+    }
+
+    fn worker_bluetooth_pnp(rx: Receiver<Msg>, sink: EventSink, rest: Arc<AtomicBool>, event_driven: bool) {
         let mut known: HashMap<String, BluetoothDeviceSnapshot> = HashMap::new();
         for dev in query_present_bluetooth_devices() {
             known.insert(dev.mac.clone(), dev);
         }
         crate::pinfo!("bluetooth-pnp: initialized with {} connected device(s)", known.len());
 
-        let interval = Duration::from_millis(1500);
         loop {
-            match rx.recv_timeout(interval) {
-                Ok(Msg::Stop) => break,
-                Ok(Msg::Changed) | Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let current_list = query_present_bluetooth_devices();
-                    let mut current_map: HashMap<String, BluetoothDeviceSnapshot> = HashMap::new();
-                    for dev in current_list {
-                        current_map.insert(dev.mac.clone(), dev);
-                    }
+            let timeout = bt_pnp_poll_timeout(!known.is_empty(), rest.load(Ordering::Relaxed), event_driven);
+            let should_scan = match timeout {
+                None => match rx.recv() {
+                    Ok(Msg::Stop) | Err(_) => break,
+                    Ok(Msg::RestChanged) => continue,
+                    Ok(Msg::Changed) => match wait_coalesced(&rx, Duration::from_millis(250)) {
+                        CoalesceOutcome::Ready => true,
+                        CoalesceOutcome::Stop => break,
+                    },
+                },
+                Some(dur) => match rx.recv_timeout(dur) {
+                    Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(Msg::RestChanged) => continue,
+                    Ok(Msg::Changed) => match wait_coalesced(&rx, Duration::from_millis(250)) {
+                        CoalesceOutcome::Ready => true,
+                        CoalesceOutcome::Stop => break,
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => true,
+                },
+            };
+            if !should_scan {
+                continue;
+            }
 
-                    for (mac, curr) in &current_map {
-                        match known.get(mac) {
-                            None => {
-                                crate::pinfo!("bluetooth-pnp: device connected: {} ({mac}, audio {})", curr.name, curr.audio);
-                                sink.send(AppEvent::Bluetooth {
-                                    name: curr.name.clone(),
-                                    connected: true,
-                                    battery: curr.battery,
-                                    audio: curr.audio,
-                                });
-                            }
-                            Some(prev) => {
-                                if prev.battery != curr.battery && curr.battery.is_some() {
-                                    crate::pinfo!("bluetooth-pnp: device battery updated: {} -> {:?}", curr.name, curr.battery);
-                                    sink.send(AppEvent::Bluetooth {
-                                        name: curr.name.clone(),
-                                        connected: true,
-                                        battery: curr.battery,
-                                        audio: curr.audio,
-                                    });
-                                }
-                            }
-                        }
-                    }
+            let current_list = query_present_bluetooth_devices();
+            let mut current_map: HashMap<String, BluetoothDeviceSnapshot> = HashMap::new();
+            for dev in current_list {
+                current_map.insert(dev.mac.clone(), dev);
+            }
 
-                    for (mac, prev) in &known {
-                        if !current_map.contains_key(mac) {
-                            crate::pinfo!("bluetooth-pnp: device disconnected: {} ({mac})", prev.name);
+            for (mac, curr) in &current_map {
+                match known.get(mac) {
+                    None => {
+                        crate::pinfo!("bluetooth-pnp: device connected: {} ({mac}, audio {})", curr.name, curr.audio);
+                        sink.send(AppEvent::Bluetooth {
+                            name: curr.name.clone(),
+                            connected: true,
+                            battery: curr.battery,
+                            audio: curr.audio,
+                        });
+                    }
+                    Some(prev) => {
+                        if prev.battery != curr.battery && curr.battery.is_some() {
+                            crate::pinfo!("bluetooth-pnp: device battery updated: {} -> {:?}", curr.name, curr.battery);
                             sink.send(AppEvent::Bluetooth {
-                                name: prev.name.clone(),
-                                connected: false,
-                                battery: None,
-                                audio: prev.audio,
+                                name: curr.name.clone(),
+                                connected: true,
+                                battery: curr.battery,
+                                audio: curr.audio,
                             });
                         }
                     }
-
-                    known = current_map;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+
+            for (mac, prev) in &known {
+                if !current_map.contains_key(mac) {
+                    crate::pinfo!("bluetooth-pnp: device disconnected: {} ({mac})", prev.name);
+                    sink.send(AppEvent::Bluetooth {
+                        name: prev.name.clone(),
+                        connected: false,
+                        battery: None,
+                        audio: prev.audio,
+                    });
+                }
+            }
+
+            known = current_map;
         }
     }
 
@@ -360,6 +592,7 @@ mod win_imp {
         }
 
         let mut map: HashMap<String, BluetoothDeviceSnapshot> = HashMap::new();
+        let mut id_u16: Vec<u16> = Vec::with_capacity(128);
 
         for id in &ids {
             let mac = match extract_bt_mac(id) {
@@ -368,7 +601,9 @@ mod win_imp {
             };
 
             let mut devnode: u32 = 0;
-            let id_u16: Vec<u16> = format!("{id}\0").encode_utf16().collect();
+            id_u16.clear();
+            id_u16.extend(id.encode_utf16());
+            id_u16.push(0);
             let res = unsafe { CM_Locate_DevNodeW(&mut devnode, PCWSTR::from_raw(id_u16.as_ptr()), CM_LOCATE_DEVNODE_FLAGS(0)) };
             if res != CR_SUCCESS {
                 continue;
@@ -379,11 +614,11 @@ mod win_imp {
                 .unwrap_or_default();
 
             let battery = query_devnode_battery(devnode);
-            let id_upper = id.to_uppercase();
-            let is_audio = id_upper.contains("0000110B")
-                || id_upper.contains("0000110E")
-                || id_upper.contains("0000111E")
-                || id_upper.contains("00001108")
+            let id_bytes = id.as_bytes();
+            let is_audio = contains_ascii_ci(id_bytes, b"0000110B")
+                || contains_ascii_ci(id_bytes, b"0000110E")
+                || contains_ascii_ci(id_bytes, b"0000111E")
+                || contains_ascii_ci(id_bytes, b"00001108")
                 || is_bluetooth_audio_endpoint(id, &name);
 
             map.entry(mac.clone())
@@ -494,8 +729,11 @@ mod win_imp {
         while let Ok(msg) = rx.recv() {
             match msg {
                 Msg::Stop => break,
+                Msg::RestChanged => continue,
                 Msg::Changed => {
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    if wait_coalesced(&rx, Duration::from_millis(2500)) == CoalesceOutcome::Stop {
+                        break;
+                    }
                     let curr_state = is_ethernet_connected();
                     if curr_state != last_state {
                         last_state = curr_state;
@@ -593,6 +831,8 @@ impl BluetoothPnpWatcher {
     pub fn start(_sink: EventSink) -> Result<Self, String> {
         Ok(Self)
     }
+
+    pub fn set_rest(&self, _away_or_saver: bool) {}
 }
 
 #[cfg(not(windows))]
@@ -694,5 +934,60 @@ mod tests {
         let devices = query_present_bluetooth_devices();
         println!("query_present_bluetooth_devices found: {:?}", devices);
         let _ = devices.len();
+    }
+
+    #[test]
+    fn test_bt_pnp_filter_matches_bthenum_utf16_case_insensitive() {
+        let u16s = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(is_bt_pnp_instance_id(&u16s(r"BTHENUM\Dev_1E928008E018\8&225d8a66&0")));
+        assert!(is_bt_pnp_instance_id(&u16s(r"bthenum\{0000110b-0000-1000-8000-00805f9b34fb}")));
+        assert!(is_bt_pnp_instance_id(&u16s(r"\\?\BTHENUM#Dev_1E928008E018#...")));
+        assert!(is_bt_pnp_instance_id(&u16s(r"BTHLE\Dev_aabbccddeeff\...")));
+        assert!(is_bt_pnp_instance_id(&u16s(r"bthledevice\{0000180f-0000-1000-8000-00805f9b34fb}")));
+        assert!(!is_bt_pnp_instance_id(&u16s(r"PCI\VEN_8086&DEV_1234")));
+        assert!(!is_bt_pnp_instance_id(&u16s(r"USB\VID_1234&PID_5678")));
+        assert!(!is_bt_pnp_instance_id(&[]));
+        assert!(!is_bt_pnp_instance_id(&[0, b'B' as u16, b'T' as u16]));
+    }
+
+    #[test]
+    fn test_bt_pnp_wait_timeout_zero_wakeups_at_rest() {
+        use std::time::Duration;
+        // Tidak ada perangkat tersambung -> selalu tidur INFINITE (None), baik event-driven maupun rest
+        assert_eq!(bt_pnp_poll_timeout(false, false, true), None);
+        assert_eq!(bt_pnp_poll_timeout(false, true, true), None);
+        // Ada perangkat tersambung tapi away/battery saver -> tidur INFINITE (None)
+        assert_eq!(bt_pnp_poll_timeout(true, true, true), None);
+        assert_eq!(bt_pnp_poll_timeout(true, true, false), None);
+        // Ada perangkat tersambung & aktif dengan CM_Register_Notification -> cek baterai 60 detik
+        assert_eq!(bt_pnp_poll_timeout(true, false, true), Some(Duration::from_secs(60)));
+        // Fallback tanpa CM_Register_Notification saat aktif -> 5 detik
+        assert_eq!(bt_pnp_poll_timeout(true, false, false), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_wait_coalesced_merges_burst_and_stops_immediately() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // 1. Burst 10 Msg::Changed digabung menjadi 1 CoalesceOutcome::Ready
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..10 {
+            tx.send(Msg::Changed).unwrap();
+        }
+        assert_eq!(wait_coalesced(&rx, Duration::from_millis(60)), CoalesceOutcome::Ready);
+        assert!(rx.try_recv().is_err(), "seluruh burst harus sudah terkuras");
+
+        // 2. Msg::Stop di tengah window debounce langsung berhenti < 100ms
+        let (tx2, rx2) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = tx2.send(Msg::Stop);
+        });
+        let started = Instant::now();
+        assert_eq!(wait_coalesced(&rx2, Duration::from_millis(2500)), CoalesceOutcome::Stop);
+        assert!(started.elapsed() < Duration::from_millis(300), "Stop harus langsung keluar tanpa menunggu 2.5s");
+        handle.join().unwrap();
     }
 }

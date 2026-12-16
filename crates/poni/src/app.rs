@@ -546,6 +546,8 @@ pub struct App {
     notify: Option<services::notifications::Listener>,
     /// Day when 21:00 task reminder was last fired (YYYYMMDD).
     task_reminded_day: Option<u32>,
+    /// Last unix second evaluated by `calendar_tick` (throttles to <= 1/s).
+    last_calendar_unix: Option<i64>,
 }
 
 /// The island window: position and size in screen pixels.
@@ -735,6 +737,7 @@ impl App {
             updater: None,
             notify: None,
             task_reminded_day: None,
+            last_calendar_unix: None,
         })
     }
 
@@ -744,7 +747,9 @@ impl App {
         self.st.power = services::power::query();
         services::power::register(self.helper);
         if !fake {
-            self.services = Some(Services::start(&self.sink, self.hwnd, self.helper, &self.st.settings, self.oyenza_activity()));
+            let svcs = Services::start(&self.sink, self.hwnd, self.helper, &self.st.settings, self.oyenza_activity());
+            svcs.set_rest(self.locked || self.display_off, self.st.power.saver);
+            self.services = Some(svcs);
             self.sync_top_watch();
             self.st.paired = self.services.as_ref().map(|s| paired_phones(s.pairs())).unwrap_or_default();
             self.sync_pair_offer();
@@ -1319,6 +1324,9 @@ impl App {
                 }
                 let p = services::power::query();
                 self.on_event(AppEvent::Power(p));
+                if let Some(s) = self.services.as_ref() {
+                    s.set_rest(self.locked || self.display_off, self.st.power.saver);
+                }
                 self.tell_oyenza_activity();
                 self.tell_sysmon_rest();
                 self.set_stocks_watch();
@@ -1338,6 +1346,9 @@ impl App {
                         self.st.connectivity_queue.clear();
                     }
                     _ => {}
+                }
+                if let Some(s) = self.services.as_ref() {
+                    s.set_rest(self.locked || self.display_off, self.st.power.saver);
                 }
                 self.tell_oyenza_activity();
                 self.tell_sysmon_rest();
@@ -1447,13 +1458,6 @@ impl App {
             if !(out.again || ran || dirty) {
                 break;
             }
-        }
-        if let Some(s) = self.services.as_mut() {
-            s.update_osd_suppression(
-                self.st.settings.suppress_windows_volume_osd,
-                self.st.settings.suppress_windows_brightness_osd,
-            );
-            s.update_toast_suppression(self.st.settings.suppress_windows_toast_banners);
         }
     }
 
@@ -1920,6 +1924,7 @@ impl App {
                 o.agenda = Some(day);
                 o.agenda_unix = Some(self.st.unix);
                 o.agenda_state = crate::state::AgendaState::Ready;
+                self.last_calendar_unix = None;
             }
             OyenzaEvent::DayUnavailable => {
                 self.st.oyenza.agenda = None;
@@ -2204,6 +2209,25 @@ impl App {
             // Off while the page is closed: the kept minute goes, so the next opening starts fresh.
             if !history && !self.sysmon_on && !self.st.game.active {
                 self.st.system.clear();
+            }
+        }
+        if before.calendar_remind_min != self.st.settings.calendar_remind_min {
+            self.last_calendar_unix = None;
+        }
+        if let Some(s) = self.services.as_mut() {
+            if before.suppress_windows_volume_osd != self.st.settings.suppress_windows_volume_osd
+                || before.suppress_windows_brightness_osd != self.st.settings.suppress_windows_brightness_osd
+            {
+                s.update_osd_suppression(
+                    self.st.settings.suppress_windows_volume_osd,
+                    self.st.settings.suppress_windows_brightness_osd,
+                );
+            }
+            if before.suppress_windows_toast_banners != self.st.settings.suppress_windows_toast_banners {
+                s.update_toast_suppression(self.st.settings.suppress_windows_toast_banners);
+            }
+            if before.privacy_indicator != self.st.settings.privacy_indicator && self.selftest.is_none() {
+                s.set_privacy(self.st.settings.privacy_indicator, self.locked || self.display_off);
             }
         }
     }
@@ -3505,35 +3529,41 @@ impl App {
     fn tick(&mut self) {
         self.check_recorder_alive();
         let now = self.st.now;
-        let mut pt = windows::Win32::Foundation::POINT::default();
-        let mouse_moved = if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
-            let cur = (pt.x, pt.y);
-            let moved = self.last_cursor.map_or(false, |last| last != cur);
-            self.last_cursor = Some(cur);
-            moved
-        } else {
-            false
-        };
         let is_away = self.locked || self.display_off;
-        let was_waving = self.st.idle_tracker.is_waving();
-        let dt = if is_away {
-            0.0
-        } else if self.last_idle_tick > 0.0 {
-            (now - self.last_idle_tick).max(0.0).min(1.0)
-        } else {
-            0.016
-        };
-        self.last_idle_tick = now;
-        if is_away {
-            if was_waving {
-                self.st.idle_tracker.reset();
-                self.request_frame();
+        let track_eyes = self.st.settings.idle_style == IdleStyle::Eyes && !oyen::on(self.st.settings.theme);
+        if track_eyes {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let mouse_moved = if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+                let cur = (pt.x, pt.y);
+                let moved = self.last_cursor.map_or(false, |last| last != cur);
+                self.last_cursor = Some(cur);
+                moved
+            } else {
+                false
+            };
+            let was_waving = self.st.idle_tracker.is_waving();
+            let dt = if is_away {
+                0.0
+            } else if self.last_idle_tick > 0.0 {
+                (now - self.last_idle_tick).max(0.0).min(1.0)
+            } else {
+                0.016
+            };
+            self.last_idle_tick = now;
+            if is_away {
+                if was_waving {
+                    self.st.idle_tracker.reset();
+                    self.request_frame();
+                }
+            } else {
+                self.st.idle_tracker.tick(dt, mouse_moved);
+                if was_waving != self.st.idle_tracker.is_waving() {
+                    self.request_frame();
+                }
             }
         } else {
-            self.st.idle_tracker.tick(dt, mouse_moved);
-            if was_waving != self.st.idle_tracker.is_waving() {
-                self.request_frame();
-            }
+            self.last_cursor = None;
+            self.last_idle_tick = 0.0;
         }
         if let Some(h) = &self.st.hud {
             if now >= h.until {
@@ -4086,8 +4116,7 @@ impl App {
         // pills for their own changes; nobody sees those while the session is
         // locked or the display is off, so they rest then (the lock and
         // display events ask for a frame, which picks them up again).
-        let singing = self.mode == Mode::Activity(activities::Activity::Media);
-        let watched = visible && !((pill::on(self.st.settings.theme) || singing) && (self.locked || self.display_off));
+        let watched = activities::should_wake_activities(visible, self.locked, self.display_off, &self.mode, self.st.settings.theme);
         if let Some(t) = activities::next_wake(&self.mode, &self.st).filter(|_| watched) {
             consider(t);
         }
@@ -4436,12 +4465,18 @@ impl App {
     }
 
     fn calendar_tick(&mut self) {
-        if self.st.settings.calendar_remind_min == 0 {
+        let now_unix = self.st.unix;
+        if !should_run_calendar_tick(
+            self.st.settings.calendar_remind_min,
+            self.st.oyenza.agenda.is_some(),
+            now_unix,
+            self.last_calendar_unix,
+        ) {
             return;
         }
+        self.last_calendar_unix = Some(now_unix);
         let today = self.st.local.day_key();
         let local_sec = self.st.local.hour as i64 * 3600 + self.st.local.minute as i64 * 60 + self.st.local.second as i64;
-        let now_unix = self.st.unix;
 
         let mut chime_at = None;
         let mut started_event = None;
@@ -5698,6 +5733,11 @@ fn files_label(n: usize) -> String {
     format!("{n} {}", if n == 1 { "file" } else { "files" })
 }
 
+#[inline]
+pub(crate) fn should_run_calendar_tick(remind_min: u32, has_agenda: bool, unix: i64, last_unix: Option<i64>) -> bool {
+    remind_min > 0 && has_agenda && last_unix != Some(unix)
+}
+
 // The Downloads page's commands and yt-dlp's reports.
 #[path = "app_downloads.rs"]
 mod downloads;
@@ -5923,5 +5963,14 @@ mod tests {
         // 7. In game with readout showing (readout_away = false):
         // Island stays shown
         assert!(!should_fullscreen_hide(true, false, true, false, true, false));
+    }
+
+    #[test]
+    fn test_should_run_calendar_tick() {
+        assert!(!should_run_calendar_tick(0, true, 1000, None));
+        assert!(!should_run_calendar_tick(5, false, 1000, None));
+        assert!(!should_run_calendar_tick(5, true, 1000, Some(1000)));
+        assert!(should_run_calendar_tick(5, true, 1000, None));
+        assert!(should_run_calendar_tick(5, true, 1001, Some(1000)));
     }
 }

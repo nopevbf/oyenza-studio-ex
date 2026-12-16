@@ -32,8 +32,72 @@ const MIC_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Capab
 
 pub struct PrivacyService {
     stop: Arc<AtomicBool>,
+    away: Arc<AtomicBool>,
     stop_event: HANDLE,
+    wake_event: HANDLE,
     worker: Option<JoinHandle<()>>,
+}
+
+#[inline]
+pub(crate) fn privacy_wait_timeout_ms(active: bool, away: bool) -> u32 {
+    if active && !away { 1500 } else { INFINITE }
+}
+
+#[inline]
+pub(crate) fn evaluate_with_probes(
+    cam_streaming: bool,
+    wasapi_mic: bool,
+    cam_tree: impl FnOnce() -> bool,
+    mic_tree: impl FnOnce() -> bool,
+) -> PrivacyState {
+    let camera = cam_streaming || cam_tree();
+    let microphone = wasapi_mic || mic_tree();
+    PrivacyState::new(camera, microphone)
+}
+
+#[inline]
+pub(crate) fn utf16_eq_ignore_ascii_case(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| x == y || (x <= 0x7F && y <= 0x7F && (x as u8).eq_ignore_ascii_case(&(y as u8))))
+}
+
+pub(crate) fn extract_exe_name_utf16(key_name: &[u16]) -> Option<&[u16]> {
+    let is_trim = |c: u16| matches!(c, 0 | 0x20 | 0x09 | 0x0D | 0x0A);
+    let mut s = key_name;
+    while let Some(&first) = s.first() {
+        if is_trim(first) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if is_trim(last) {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let start = s
+        .iter()
+        .rposition(|&c| c == b'#' as u16 || c == b'\\' as u16 || c == b'/' as u16)
+        .map_or(0, |i| i + 1);
+    let mut exe = &s[start..];
+    while let Some(&first) = exe.first() {
+        if is_trim(first) {
+            exe = &exe[1..];
+        } else {
+            break;
+        }
+    }
+    let suffix = [b'.' as u16, b'e' as u16, b'x' as u16, b'e' as u16];
+    if exe.len() >= 4 && utf16_eq_ignore_ascii_case(&exe[exe.len() - 4..], &suffix) {
+        Some(exe)
+    } else {
+        None
+    }
 }
 
 // Media Foundation camera sensor streaming callback
@@ -138,12 +202,15 @@ impl IAudioSessionNotification_Impl for MicSessionNotification_Impl {
     }
 }
 
+#[cfg(test)]
 pub fn is_any_mic_active() -> bool {
+    let enumerator: Option<IMMDeviceEnumerator> = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+    is_any_mic_active_with(enumerator.as_ref())
+}
+
+fn is_any_mic_active_with(enumerator: Option<&IMMDeviceEnumerator>) -> bool {
+    let Some(enumerator) = enumerator else { return false };
     unsafe {
-        let enumerator: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-            Ok(e) => e,
-            Err(_) => return false,
-        };
         let collection = match enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) {
             Ok(c) => c,
             Err(_) => return false,
@@ -173,27 +240,74 @@ pub fn is_any_mic_active() -> bool {
     false
 }
 
+fn prune_expired_wasapi_sessions(retained_events: &Arc<std::sync::Mutex<Vec<(IAudioSessionControl, IAudioSessionEvents)>>>) {
+    let Ok(mut lock) = retained_events.lock() else { return };
+    let mut i = 0;
+    while i < lock.len() {
+        let expired = unsafe {
+            lock[i]
+                .0
+                .cast::<IAudioSessionControl2>()
+                .and_then(|c| c.GetState())
+                .map(|s| s == AudioSessionStateExpired)
+                .unwrap_or(true)
+        };
+        if expired {
+            let (session, events) = lock.swap_remove(i);
+            unsafe {
+                let _ = session.UnregisterAudioSessionNotification(&events);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 impl PrivacyService {
     pub fn start(sink: EventSink) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
+        let away = Arc::new(AtomicBool::new(false));
         let stop_event = unsafe { CreateEventW(None, true, false, None) }
             .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        let wake_event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| {
+                unsafe { let _ = CloseHandle(stop_event); }
+                format!("CreateEventW wake failed: {e}")
+            })?;
 
         let stop_clone = stop.clone();
+        let away_clone = away.clone();
         let stop_h = stop_event.0 as usize;
+        let wake_h = wake_event.0 as usize;
 
         let worker = std::thread::Builder::new()
             .name("privacy-watcher".into())
             .spawn(move || {
-                run_watcher(sink, stop_clone, HANDLE(stop_h as *mut _));
+                run_watcher(sink, stop_clone, away_clone, HANDLE(stop_h as *mut _), HANDLE(wake_h as *mut _));
             })
-            .map_err(|e| format!("spawn privacy watcher failed: {e}"))?;
+            .map_err(|e| {
+                unsafe {
+                    let _ = CloseHandle(stop_event);
+                    let _ = CloseHandle(wake_event);
+                }
+                format!("spawn privacy watcher failed: {e}")
+            })?;
 
         Ok(Self {
             stop,
+            away,
             stop_event,
+            wake_event,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_away(&self, away: bool) {
+        if self.away.swap(away, Ordering::SeqCst) != away {
+            unsafe {
+                let _ = SetEvent(self.wake_event);
+            }
+        }
     }
 }
 
@@ -208,11 +322,12 @@ impl Drop for PrivacyService {
         }
         unsafe {
             let _ = CloseHandle(self.stop_event);
+            let _ = CloseHandle(self.wake_event);
         }
     }
 }
 
-fn run_watcher(sink: EventSink, stop: Arc<AtomicBool>, stop_event: HANDLE) {
+fn run_watcher(sink: EventSink, stop: Arc<AtomicBool>, away: Arc<AtomicBool>, stop_event: HANDLE, wake_event: HANDLE) {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut cam_hkey = HKEY::default();
     let mut mic_hkey = HKEY::default();
@@ -256,9 +371,10 @@ fn run_watcher(sink: EventSink, stop: Arc<AtomicBool>, stop_event: HANDLE) {
     // 2. Try registering Core Audio WASAPI listeners on all active microphone capture endpoints
     let mut wasapi_managers: Vec<(IAudioSessionManager2, IAudioSessionNotification)> = Vec::new();
     let retained_events = Arc::new(std::sync::Mutex::new(Vec::<(IAudioSessionControl, IAudioSessionEvents)>::new()));
+    let enumerator: Option<IMMDeviceEnumerator> = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
 
     unsafe {
-        if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+        if let Some(enumerator) = enumerator.as_ref() {
             if let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) {
                 let dev_count = collection.GetCount().unwrap_or(0);
                 for d in 0..dev_count {
@@ -297,42 +413,56 @@ fn run_watcher(sink: EventSink, stop: Arc<AtomicBool>, stop_event: HANDLE) {
     crate::pinfo!("privacy: watcher started (cam_ok={cam_ok}, mic_ok={mic_ok}, mf={}, wasapi_mic={})", mf_monitor.is_some(), wasapi_ok);
 
     // Initial sensor state evaluation
-    let mut last_state = evaluate_privacy(cam_hkey, mic_hkey, cam_streaming.load(Ordering::SeqCst));
+    let mut last_state = evaluate_privacy(cam_hkey, mic_hkey, cam_streaming.load(Ordering::SeqCst), enumerator.as_ref());
     crate::pinfo!("privacy: initial state camera={}, mic={}", last_state.camera, last_state.microphone);
     sink.send(AppEvent::Privacy(last_state));
 
+    let filter = REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME;
+    let mut cam_armed = false;
+    let mut mic_armed = false;
+
     while !stop.load(Ordering::SeqCst) {
-        // Arm notifications (watching the whole subtree so subkey app changes and key additions trigger it)
-        let filter = REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME;
-        if cam_ok {
+        // Arm registry notifications only when not yet armed (never re-arm on timeout/wake).
+        if cam_ok && !cam_armed {
             unsafe {
-                let _ = RegNotifyChangeKeyValue(cam_hkey, true, filter, cam_event, true);
+                if RegNotifyChangeKeyValue(cam_hkey, true, filter, cam_event, true).is_ok() {
+                    cam_armed = true;
+                }
             }
         }
-        if mic_ok {
+        if mic_ok && !mic_armed {
             unsafe {
-                let _ = RegNotifyChangeKeyValue(mic_hkey, true, filter, mic_event, true);
+                if RegNotifyChangeKeyValue(mic_hkey, true, filter, mic_event, true).is_ok() {
+                    mic_armed = true;
+                }
             }
         }
 
-        // AGENTS.md rule: Zero polling at rest (INFINITE). When a sensor is active, poll every 1500 ms
-        // so that if a process closes its stream or terminates without firing an event, the privacy
-        // dot turns off cleanly within 1.5 seconds, then immediately resumes INFINITE sleep.
-        let wait_timeout_ms = if last_state.camera || last_state.microphone {
-            1500
-        } else {
-            INFINITE
-        };
+        let wait_timeout_ms = privacy_wait_timeout_ms(
+            last_state.camera || last_state.microphone,
+            away.load(Ordering::SeqCst),
+        );
 
-        let handles = [stop_event, cam_event, mic_event, mf_event, mic_wasapi_event];
+        let handles = [stop_event, wake_event, cam_event, mic_event, mf_event, mic_wasapi_event];
         let wait_res = unsafe { WaitForMultipleObjects(&handles, false, wait_timeout_ms) };
 
         if stop.load(Ordering::SeqCst) || wait_res == WAIT_OBJECT_0 {
             break;
         }
+        if wait_res.0 == WAIT_OBJECT_0.0 + 2 {
+            cam_armed = false;
+        } else if wait_res.0 == WAIT_OBJECT_0.0 + 3 {
+            mic_armed = false;
+        } else if wait_res.0 == WAIT_OBJECT_0.0 + 5 {
+            prune_expired_wasapi_sessions(&retained_events);
+        }
 
-        // State changed or periodic check while sensor active
-        let new_state = evaluate_privacy(cam_hkey, mic_hkey, cam_streaming.load(Ordering::SeqCst));
+        // Skip redundant hardware evaluation if waking purely to enter away/sleep state.
+        if wait_res.0 == WAIT_OBJECT_0.0 + 1 && away.load(Ordering::SeqCst) {
+            continue;
+        }
+
+        let new_state = evaluate_privacy(cam_hkey, mic_hkey, cam_streaming.load(Ordering::SeqCst), enumerator.as_ref());
         if new_state != last_state {
             crate::pinfo!("privacy: sensor status changed -> camera={}, mic={}", new_state.camera, new_state.microphone);
             last_state = new_state;
@@ -340,14 +470,18 @@ fn run_watcher(sink: EventSink, stop: Arc<AtomicBool>, stop_event: HANDLE) {
         }
     }
 
-    // Teardown WASAPI listeners
+    // Teardown WASAPI listeners cleanly (unregister every retained session event too).
+    if let Ok(mut lock) = retained_events.lock() {
+        for (session, events) in lock.drain(..) {
+            unsafe {
+                let _ = session.UnregisterAudioSessionNotification(&events);
+            }
+        }
+    }
     for (mgr, notifier) in wasapi_managers {
         unsafe {
             let _ = mgr.UnregisterSessionNotification(&notifier);
         }
-    }
-    if let Ok(mut lock) = retained_events.lock() {
-        lock.clear();
     }
 
     // Teardown Media Foundation
@@ -385,26 +519,73 @@ fn run_watcher(sink: EventSink, stop: Arc<AtomicBool>, stop_event: HANDLE) {
     }
 }
 
-fn evaluate_privacy(cam_hkey: HKEY, mic_hkey: HKEY, cam_streaming: bool) -> PrivacyState {
-    let reg_camera = if !cam_hkey.is_invalid() {
-        is_key_tree_active(cam_hkey)
-    } else {
-        false
-    };
-    let camera = cam_streaming || reg_camera;
-
-    let wasapi_mic = is_any_mic_active();
-    let reg_microphone = if !mic_hkey.is_invalid() {
-        is_key_tree_active(mic_hkey)
-    } else {
-        false
-    };
-    let microphone = wasapi_mic || reg_microphone;
-
-    PrivacyState::new(camera, microphone)
+fn evaluate_privacy(
+    cam_hkey: HKEY,
+    mic_hkey: HKEY,
+    cam_streaming: bool,
+    enumerator: Option<&IMMDeviceEnumerator>,
+) -> PrivacyState {
+    let wasapi_mic = is_any_mic_active_with(enumerator);
+    if cam_streaming && wasapi_mic {
+        return PrivacyState::new(true, true);
+    }
+    let procs = std::cell::RefCell::new(ProcessSnapshot::new());
+    evaluate_with_probes(
+        cam_streaming,
+        wasapi_mic,
+        || !cam_hkey.is_invalid() && is_key_tree_active(cam_hkey, &mut procs.borrow_mut()),
+        || !mic_hkey.is_invalid() && is_key_tree_active(mic_hkey, &mut procs.borrow_mut()),
+    )
 }
 
-fn is_key_tree_active(root: HKEY) -> bool {
+struct ProcessSnapshot {
+    loaded: bool,
+    names: Vec<u16>,
+}
+
+impl ProcessSnapshot {
+    fn new() -> Self {
+        Self { loaded: false, names: Vec::new() }
+    }
+
+    fn is_running(&mut self, target_exe: &[u16]) -> bool {
+        if !self.loaded {
+            self.loaded = true;
+            unsafe {
+                if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                    let mut entry = PROCESSENTRY32W {
+                        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                        ..Default::default()
+                    };
+                    if Process32FirstW(snap, &mut entry).is_ok() {
+                        loop {
+                            let sz = &entry.szExeFile;
+                            let len = sz.iter().position(|&c| c == 0).unwrap_or(sz.len());
+                            if len > 0 {
+                                self.names.extend_from_slice(&sz[..len]);
+                                self.names.push(0);
+                            }
+                            if Process32NextW(snap, &mut entry).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = CloseHandle(snap);
+                } else {
+                    return true;
+                }
+            }
+            if self.names.is_empty() {
+                return true;
+            }
+        }
+        self.names
+            .split(|&c| c == 0)
+            .any(|name| !name.is_empty() && utf16_eq_ignore_ascii_case(name, target_exe))
+    }
+}
+
+fn is_key_tree_active(root: HKEY, procs: &mut ProcessSnapshot) -> bool {
     let mut subkey_idx = 0;
     let mut name_buf = [0u16; 260];
 
@@ -442,14 +623,14 @@ fn is_key_tree_active(root: HKEY) -> bool {
         }.is_ok() {
             if is_non_packaged {
                 // Scan all apps inside NonPackaged
-                let active = scan_app_keys(child_hkey);
+                let active = scan_app_keys(child_hkey, procs);
                 unsafe { let _ = RegCloseKey(child_hkey); }
                 if active {
                     return true;
                 }
             } else {
                 // Direct subkey (UWP app)
-                let active = is_app_active(child_hkey, None);
+                let active = is_app_active(child_hkey, None, procs);
                 unsafe { let _ = RegCloseKey(child_hkey); }
                 if active {
                     return true;
@@ -461,7 +642,7 @@ fn is_key_tree_active(root: HKEY) -> bool {
     false
 }
 
-fn scan_app_keys(parent: HKEY) -> bool {
+fn scan_app_keys(parent: HKEY, procs: &mut ProcessSnapshot) -> bool {
     let mut idx = 0;
     let mut name_buf = [0u16; 260];
 
@@ -495,7 +676,7 @@ fn scan_app_keys(parent: HKEY) -> bool {
             )
         }.is_ok() {
             let subkey_slice = &name_buf[..name_len as usize];
-            let active = is_app_active(app_hkey, Some(subkey_slice));
+            let active = is_app_active(app_hkey, Some(subkey_slice), procs);
             unsafe { let _ = RegCloseKey(app_hkey); }
             if active {
                 return true;
@@ -506,7 +687,7 @@ fn scan_app_keys(parent: HKEY) -> bool {
     false
 }
 
-fn is_app_active(app_hkey: HKEY, key_name: Option<&[u16]>) -> bool {
+fn is_app_active(app_hkey: HKEY, key_name: Option<&[u16]>, procs: &mut ProcessSnapshot) -> bool {
     let mut start_time = 0u64;
     let mut start_size = std::mem::size_of::<u64>() as u32;
     let start_res = unsafe {
@@ -537,62 +718,29 @@ fn is_app_active(app_hkey: HKEY, key_name: Option<&[u16]>) -> bool {
     let effective_stop = if stop_res.is_ok() { stop_time } else { 0 };
 
     if poni_core::privacy::is_usage_active(effective_start, effective_stop) {
-        // If key_name is provided (e.g. NonPackaged app path encoded with '#'),
-        // verify that the process is actually running using ToolHelp32 snapshot.
+        // Verify that the NonPackaged process is actually running via the lazy single ToolHelp32 snapshot.
         if let Some(name_slice) = key_name {
-            if let Some(exe_name) = extract_exe_name(name_slice) {
-                if !is_process_running(&exe_name) {
+            if let Some(exe_name) = extract_exe_name_utf16(name_slice) {
+                if !procs.is_running(exe_name) {
                     return false;
                 }
             }
         }
-        let label = key_name.map(String::from_utf16_lossy).unwrap_or_else(|| "UWP-App".into());
-        crate::pinfo!("privacy: active sensor detected on key: {} (start={}, stop={})", label, effective_start, effective_stop);
         return true;
     }
 
     false
 }
 
+#[cfg(test)]
 fn extract_exe_name(key_name: &[u16]) -> Option<String> {
-    let s = String::from_utf16_lossy(key_name);
-    let trimmed = s.trim_matches(['\0', ' ', '\t', '\r', '\n']);
-    let last = trimmed.rsplit(['#', '\\', '/']).next()?.trim();
-    if last.to_lowercase().ends_with(".exe") {
-        Some(last.to_string())
-    } else {
-        None
-    }
+    extract_exe_name_utf16(key_name).map(String::from_utf16_lossy)
 }
 
+#[cfg(test)]
 fn is_process_running(target_exe: &str) -> bool {
-    unsafe {
-        let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(s) => s,
-            Err(_) => return true, // fallback to true if snapshot fails
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut found = false;
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let sz_exe = &entry.szExeFile;
-                let len = sz_exe.iter().position(|&c| c == 0).unwrap_or(sz_exe.len());
-                let exe_name = String::from_utf16_lossy(&sz_exe[..len]);
-                if exe_name.eq_ignore_ascii_case(target_exe) {
-                    found = true;
-                    break;
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-        found
-    }
+    let exe_u16: Vec<u16> = target_exe.encode_utf16().collect();
+    ProcessSnapshot::new().is_running(&exe_u16)
 }
 
 fn is_utf16_equal(slice: &[u16], s: &str) -> bool {
@@ -681,5 +829,64 @@ mod tests {
                 let _ = MFShutdown();
             }
         }
+    }
+
+    #[test]
+    fn test_utf16_eq_ignore_ascii_case() {
+        let u16s = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(utf16_eq_ignore_ascii_case(&u16s("chrome.exe"), &u16s("CHROME.EXE")));
+        assert!(utf16_eq_ignore_ascii_case(&u16s("Zoom.EXE"), &u16s("zoom.exe")));
+        assert!(!utf16_eq_ignore_ascii_case(&u16s("chrome.exe"), &u16s("chrome.ex")));
+        assert!(!utf16_eq_ignore_ascii_case(&[], &u16s("a.exe")));
+        assert!(utf16_eq_ignore_ascii_case(&[], &[]));
+
+        let raw: Vec<u16> = "C:#Program Files#Google#Chrome#Application#chrome.exe\0 ".encode_utf16().collect();
+        let ex = extract_exe_name_utf16(&raw).expect("harus mengekstrak slice UTF-16 exe");
+        assert!(utf16_eq_ignore_ascii_case(ex, &u16s("CHROME.EXE")));
+        assert!(extract_exe_name_utf16(&u16s("Microsoft.WindowsCamera_8wekyb3d8bbwe")).is_none());
+    }
+
+    #[test]
+    fn test_privacy_wait_timeout_ms() {
+        assert_eq!(privacy_wait_timeout_ms(false, false), INFINITE);
+        assert_eq!(privacy_wait_timeout_ms(false, true), INFINITE);
+        assert_eq!(privacy_wait_timeout_ms(true, true), INFINITE);
+        assert_eq!(privacy_wait_timeout_ms(true, false), 1500);
+    }
+
+    #[test]
+    fn test_evaluate_privacy_with_short_circuit() {
+        let mut cam_tree_called = false;
+        let mut mic_tree_called = false;
+        let st = evaluate_with_probes(
+            true,
+            true,
+            || {
+                cam_tree_called = true;
+                false
+            },
+            || {
+                mic_tree_called = true;
+                false
+            },
+        );
+        assert_eq!(st, PrivacyState::new(true, true));
+        assert!(!cam_tree_called, "scan registry kamera harus dilewati saat Media Foundation sudah aktif");
+        assert!(!mic_tree_called, "scan registry mic harus dilewati saat WASAPI sudah aktif");
+
+        let st2 = evaluate_with_probes(
+            false,
+            false,
+            || {
+                cam_tree_called = true;
+                false
+            },
+            || {
+                mic_tree_called = true;
+                true
+            },
+        );
+        assert_eq!(st2, PrivacyState::new(false, true));
+        assert!(cam_tree_called && mic_tree_called);
     }
 }

@@ -392,6 +392,29 @@ pub fn is_live(m: &Mode, st: &AppState) -> bool {
     }
 }
 
+/// Whether `activities::next_wake` needs to schedule a wake timer for `mode`.
+/// Pauses idle eye blinks / Oyen rest moves and media/Pill wakes while away.
+pub fn should_wake_activities(
+    visible: bool,
+    locked: bool,
+    display_off: bool,
+    mode: &Mode,
+    theme: poni_core::settings::Theme,
+) -> bool {
+    if !visible {
+        return false;
+    }
+    if !(locked || display_off) {
+        return true;
+    }
+    !(matches!(mode, Mode::Idle | Mode::Activity(Activity::Media)) || crate::pill::on(theme))
+}
+
+/// Whether dynamic eyes require ambient frame updates (capped by `power_saver`).
+pub fn eyes_wants_live_anim(mood: poni_core::eyes::EyeMood, waving: bool, power_saver: bool) -> bool {
+    !power_saver && (waving || matches!(mood, poni_core::eyes::EyeMood::Flutter | poni_core::eyes::EyeMood::Read))
+}
+
 /// Next time the collapsed content changes on its own: eye blinks, a paused
 /// pill giving way to idle, the title peek ending. One-shot wakes, so the
 /// app stays at zero CPU in between.
@@ -1173,7 +1196,13 @@ fn get_glove_segs() -> (&'static [poni_core::svgpath::Seg], &'static [poni_core:
     (glove.as_slice(), cuff.as_slice())
 }
 
-fn transform_glove_segs(segs: &[poni_core::svgpath::Seg], at: Point, deg: f32, flip_x: bool) -> Vec<poni_core::svgpath::Seg> {
+fn transform_glove_segs(
+    segs: &[poni_core::svgpath::Seg],
+    at: Point,
+    deg: f32,
+    flip_x: bool,
+    out: &mut [poni_core::svgpath::Seg],
+) -> usize {
     use poni_core::svgpath::Seg;
     let rad = deg.to_radians();
     let (sin, cos) = rad.sin_cos();
@@ -1185,8 +1214,9 @@ fn transform_glove_segs(segs: &[poni_core::svgpath::Seg], at: Point, deg: f32, f
         let ry = xr * sin + yr * cos;
         (at.x + k * rx, at.y + k * ry)
     };
-    segs.iter()
-        .map(|s| match *s {
+    let n = segs.len().min(out.len());
+    for (dst, s) in out[..n].iter_mut().zip(segs.iter()) {
+        *dst = match *s {
             Seg::MoveTo(x, y) => {
                 let (x, y) = map(x, y);
                 Seg::MoveTo(x, y)
@@ -1208,15 +1238,17 @@ fn transform_glove_segs(segs: &[poni_core::svgpath::Seg], at: Point, deg: f32, f
                 Seg::ArcTo(rx * k, ry * k, rot + deg, large, sweep ^ flip_x, x, y)
             }
             Seg::Close => Seg::Close,
-        })
-        .collect()
+        };
+    }
+    n
 }
 
 pub fn draw_single_glove(ui: &mut Ui, glove_segs: &[poni_core::svgpath::Seg], cuff_segs: &[poni_core::svgpath::Seg], at: Point, deg: f32, flip_x: bool) {
-    let glove = transform_glove_segs(glove_segs, at, deg, flip_x);
-    let cuff = transform_glove_segs(cuff_segs, at, deg, flip_x);
-    ui.c.path(&glove, Some(Color::white(0.96)), Some((Color::hex(0xb4bfcb), 1.0)));
-    ui.c.path(&cuff, Some(Color::hex(0xd5deeb)), None);
+    let mut buf = [poni_core::svgpath::Seg::Close; 32];
+    let n_glove = transform_glove_segs(glove_segs, at, deg, flip_x, &mut buf);
+    ui.c.path(&buf[..n_glove], Some(Color::white(0.96)), Some((Color::hex(0xb4bfcb), 1.0)));
+    let n_cuff = transform_glove_segs(cuff_segs, at, deg, flip_x, &mut buf);
+    ui.c.path(&buf[..n_cuff], Some(Color::hex(0xd5deeb)), None);
 }
 
 pub fn draw_dynamic_eyes(ui: &mut Ui, st: &mut AppState, body: Rect, look: f32) {
@@ -1229,7 +1261,9 @@ pub fn draw_dynamic_eyes(ui: &mut Ui, st: &mut AppState, body: Rect, look: f32) 
     }
 
     if pure_idle && st.idle_tracker.is_waving() {
-        ui.request_anim();
+        if eyes_wants_live_anim(poni_core::eyes::EyeMood::Wave, true, st.power.saver) {
+            ui.request_live();
+        }
         let (glove, cuff) = get_glove_segs();
         let t = st.now;
         let wave_l = ((t * 5.0).sin() * 25.0) as f32;
@@ -1247,13 +1281,15 @@ pub fn draw_dynamic_eyes(ui: &mut Ui, st: &mut AppState, body: Rect, look: f32) 
 
     if phase < ACTIVE_WINDOW && look.abs() < 0.1 {
         let mood = poni_core::eyes::EyeMood::from_seed(cycle_idx);
+        if eyes_wants_live_anim(mood, false, st.power.saver) {
+            ui.request_live();
+        }
         match mood {
             poni_core::eyes::EyeMood::Blink => {
                 let h = if phase < 0.25 { 2.5 } else { 11.0 };
                 draw_eye_pills(ui, cx, cy, look, h, 0.0);
             }
             poni_core::eyes::EyeMood::Flutter => {
-                ui.request_anim();
                 let sub_phase = (phase * 14.0).sin();
                 let h = if sub_phase > 0.0 { 2.5 } else { 11.0 };
                 draw_eye_pills(ui, cx, cy, look, h, 0.0);
@@ -1274,7 +1310,6 @@ pub fn draw_dynamic_eyes(ui: &mut Ui, st: &mut AppState, body: Rect, look: f32) 
                 draw_eye_pills(ui, cx, cy, -3.5, 6.5, 0.0);
             }
             poni_core::eyes::EyeMood::Read => {
-                ui.request_anim();
                 let read_offset = ((phase * 4.0).sin() * 3.5) as f32;
                 draw_eye_pills(ui, cx, cy, read_offset, 7.0, 2.0);
             }
@@ -1689,5 +1724,33 @@ mod tests {
         st.settings.idle_look_only = true;
         assert_eq!(current_activity(&st), None);
         assert_eq!(collapsed_mode(&st), Mode::Idle);
+    }
+
+    #[test]
+    fn test_should_wake_activities_pauses_idle_when_away() {
+        use poni_core::settings::Theme;
+
+        for theme in [Theme::Classic, Theme::Oyen, Theme::Glass, Theme::Pill] {
+            assert!(should_wake_activities(true, false, false, &Mode::Idle, theme));
+            assert!(!should_wake_activities(true, true, false, &Mode::Idle, theme), "{theme:?}: locked harus mempause Idle wake");
+            assert!(!should_wake_activities(true, false, true, &Mode::Idle, theme), "{theme:?}: display_off harus mempause Idle wake");
+            assert!(!should_wake_activities(false, false, false, &Mode::Idle, theme), "{theme:?}: hidden tidak boleh wake");
+        }
+        assert!(!should_wake_activities(true, true, false, &Mode::Activity(Activity::Media), Theme::Classic));
+    }
+
+    #[test]
+    fn test_eyes_wants_live_anim_respects_battery_saver() {
+        use poni_core::eyes::EyeMood;
+
+        assert!(eyes_wants_live_anim(EyeMood::Flutter, false, false));
+        assert!(eyes_wants_live_anim(EyeMood::Read, false, false));
+        assert!(eyes_wants_live_anim(EyeMood::Blink, true, false));
+        assert!(!eyes_wants_live_anim(EyeMood::Blink, false, false));
+        assert!(!eyes_wants_live_anim(EyeMood::Smile, false, false));
+        // Battery saver mempause semua animasi ambient Eyes termasuk waving
+        assert!(!eyes_wants_live_anim(EyeMood::Flutter, false, true));
+        assert!(!eyes_wants_live_anim(EyeMood::Read, false, true));
+        assert!(!eyes_wants_live_anim(EyeMood::Blink, true, true));
     }
 }

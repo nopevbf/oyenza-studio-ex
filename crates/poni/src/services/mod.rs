@@ -57,15 +57,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 pub struct Services {
     media: Option<media::MediaService>,
     lyrics: Option<lyrics::LyricsService>,
-    _audio: Option<audio::AudioService>,
+    audio: Option<audio::AudioService>,
     _bluetooth: Option<bluetooth::BluetoothService>,
-    _bluetooth_pnp: Option<crate::connectivity::watcher::BluetoothPnpWatcher>,
+    bluetooth_pnp: Option<crate::connectivity::watcher::BluetoothPnpWatcher>,
     _wifi: Option<wifi::WifiService>,
     _ethernet: Option<crate::connectivity::watcher::EthernetWatcher>,
-    _privacy: Option<privacy::PrivacyService>,
-    _osd_suppress: Option<osd_suppress::OsdSuppressService>,
-    _brightness: Option<brightness::BrightnessService>,
-    _toast_suppress: Option<toast_suppress::ToastSuppressService>,
+    privacy: Option<privacy::PrivacyService>,
+    osd_suppress: Option<osd_suppress::OsdSuppressService>,
+    brightness: Option<brightness::BrightnessService>,
+    toast_suppress: toast_suppress::ToastSuppressService,
     fullscreen: Option<fullscreen::FullscreenWatcher>,
     oyenza: Option<oyenza::OyenzaService>,
     pairdrop: Option<pairdrop::PairDropService>,
@@ -102,7 +102,11 @@ impl Services {
         let bluetooth_pnp = started("bluetooth-pnp", crate::connectivity::watcher::BluetoothPnpWatcher::start(sink.clone()));
         let wifi = started("wifi", wifi::WifiService::start(sink.clone()));
         let ethernet = started("ethernet", crate::connectivity::watcher::EthernetWatcher::start(sink.clone()));
-        let privacy = started("privacy", privacy::PrivacyService::start(sink.clone()));
+        let privacy = if settings.privacy_indicator {
+            started("privacy", privacy::PrivacyService::start(sink.clone()))
+        } else {
+            None
+        };
         let fullscreen = started("fullscreen", fullscreen::FullscreenWatcher::start(helper, sink.clone()));
         // Idle (no calls) until the person signs in to Oyenza from the tray.
         let oyenza = started("oyenza", oyenza::OyenzaService::start(sink.clone(), activity));
@@ -122,12 +126,17 @@ impl Services {
         let addons = started("add-ons", addons::AddonService::start(sink.clone(), on));
         let brightness = started("brightness", brightness::BrightnessService::start(sink.clone()));
         let osd_suppress = if settings.suppress_windows_volume_osd || settings.suppress_windows_brightness_osd {
-            osd_suppress::OsdSuppressService::start(sink.clone(), settings.suppress_windows_volume_osd, settings.suppress_windows_brightness_osd)
+            osd_suppress::OsdSuppressService::start(
+                audio.as_ref().map(|a| a.control()),
+                brightness.as_ref().map(|b| b.control()),
+                settings.suppress_windows_volume_osd,
+                settings.suppress_windows_brightness_osd,
+            )
         } else {
             None
         };
-        let toast_suppress = Some(toast_suppress::ToastSuppressService::new(settings.suppress_windows_toast_banners));
-        Self { media, lyrics, _audio: audio, _bluetooth: bluetooth, _bluetooth_pnp: bluetooth_pnp, _wifi: wifi, _ethernet: ethernet, _privacy: privacy, _osd_suppress: osd_suppress, _brightness: brightness, _toast_suppress: toast_suppress, fullscreen, oyenza, pairdrop, addons, stocks: std::cell::OnceCell::new(), usage: std::cell::OnceCell::new(), downloader: std::cell::OnceCell::new(), sink: sink.clone() }
+        let toast_suppress = toast_suppress::ToastSuppressService::new(settings.suppress_windows_toast_banners);
+        Self { media, lyrics, audio, _bluetooth: bluetooth, bluetooth_pnp, _wifi: wifi, _ethernet: ethernet, privacy, osd_suppress, brightness, toast_suppress, fullscreen, oyenza, pairdrop, addons, stocks: std::cell::OnceCell::new(), usage: std::cell::OnceCell::new(), downloader: std::cell::OnceCell::new(), sink: sink.clone() }
     }
 
     pub fn stop(self, _helper: HWND) {
@@ -137,17 +146,47 @@ impl Services {
     }
 
     pub fn update_osd_suppression(&mut self, suppress_vol: bool, suppress_bri: bool) {
-        if let Some(s) = &self._osd_suppress {
+        if !suppress_vol && !suppress_bri {
+            // Unhook WH_KEYBOARD_LL completely when neither suppression option is enabled.
+            self.osd_suppress = None;
+            return;
+        }
+        if let Some(s) = &self.osd_suppress {
             s.set_suppress_volume(suppress_vol);
             s.set_suppress_brightness(suppress_bri);
-        } else if suppress_vol || suppress_bri {
-            self._osd_suppress = osd_suppress::OsdSuppressService::start(self.sink.clone(), suppress_vol, suppress_bri);
+        } else {
+            self.osd_suppress = osd_suppress::OsdSuppressService::start(
+                self.audio.as_ref().map(|a| a.control()),
+                self.brightness.as_ref().map(|b| b.control()),
+                suppress_vol,
+                suppress_bri,
+            );
         }
     }
 
     pub fn update_toast_suppression(&self, enable: bool) {
-        if let Some(t) = &self._toast_suppress {
-            t.set_suppress(enable);
+        self.toast_suppress.set_suppress(enable);
+    }
+
+    pub fn set_privacy(&mut self, enable: bool, away: bool) {
+        if !enable {
+            self.privacy = None;
+            return;
+        }
+        if self.privacy.is_none() {
+            self.privacy = started("privacy", privacy::PrivacyService::start(self.sink.clone()));
+        }
+        if let Some(p) = &self.privacy {
+            p.set_away(away);
+        }
+    }
+
+    pub fn set_rest(&self, away: bool, saver: bool) {
+        if let Some(p) = &self.privacy {
+            p.set_away(away);
+        }
+        if let Some(bt) = &self.bluetooth_pnp {
+            bt.set_rest(away || saver);
         }
     }
 

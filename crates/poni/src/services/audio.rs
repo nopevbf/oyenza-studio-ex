@@ -36,6 +36,23 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 /// How long `Drop` waits for the worker to unregister before detaching it.
 const STOP_TIMEOUT: Duration = Duration::from_millis(800);
 
+/// Control handle for requesting volume steps or mute toggles from outside
+/// `AudioService` without creating extra COM objects or threads.
+#[derive(Clone)]
+pub struct AudioControl {
+    tx: Sender<Msg>,
+}
+
+impl AudioControl {
+    pub fn step_volume(&self, up: bool) {
+        let _ = self.tx.send(Msg::StepVolume(up));
+    }
+
+    pub fn toggle_mute(&self) {
+        let _ = self.tx.send(Msg::ToggleMute);
+    }
+}
+
 /// Master-volume watcher. Dropping it unregisters every callback.
 pub struct AudioService {
     tx: Sender<Msg>,
@@ -57,6 +74,10 @@ impl AudioService {
             .map_err(|e| windows::core::Error::new(E_FAIL, format!("audio thread: {e}")))?;
         Ok(Self { tx, done, thread: Some(thread) })
     }
+
+    pub fn control(&self) -> AudioControl {
+        AudioControl { tx: self.tx.clone() }
+    }
 }
 
 impl Drop for AudioService {
@@ -76,6 +97,8 @@ impl Drop for AudioService {
 enum Msg {
     /// The default render endpoint (console or multimedia role) changed.
     DefaultChanged,
+    StepVolume(bool),
+    ToggleMute,
     Shutdown,
 }
 
@@ -253,6 +276,21 @@ fn worker(sink: EventSink, rx: Receiver<Msg>, client_tx: Sender<Msg>) {
     while let Ok(msg) = rx.recv() {
         match msg {
             Msg::Shutdown => break,
+            Msg::StepVolume(up) => {
+                apply_volume_cmd(&enumerator, &gate, &mut binding, |vol| unsafe {
+                    if up {
+                        vol.VolumeStepUp(std::ptr::null())
+                    } else {
+                        vol.VolumeStepDown(std::ptr::null())
+                    }
+                });
+            }
+            Msg::ToggleMute => {
+                apply_volume_cmd(&enumerator, &gate, &mut binding, |vol| unsafe {
+                    let muted = vol.GetMute()?;
+                    vol.SetMute(!muted.as_bool(), std::ptr::null())
+                });
+            }
             Msg::DefaultChanged => {
                 // One switch fires once per role; handle the burst once.
                 let mut shutdown = false;
@@ -279,6 +317,25 @@ fn worker(sink: EventSink, rx: Receiver<Msg>, client_tx: Sender<Msg>) {
         }
     }
     // `client`, `enumerator`, then `com` drop here, in that order.
+}
+
+fn apply_volume_cmd(
+    enumerator: &IMMDeviceEnumerator,
+    gate: &Arc<Gate>,
+    binding: &mut Option<Binding>,
+    op: impl Fn(&IAudioEndpointVolume) -> Result<()>,
+) {
+    if let Some(b) = binding.as_ref() {
+        match op(&b.volume) {
+            Ok(()) => return,
+            Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {}
+            Err(_) => return,
+        }
+    }
+    *binding = rebind(enumerator, gate, binding.take());
+    if let Some(b) = binding.as_ref() {
+        let _ = op(&b.volume);
+    }
 }
 
 /// Bind to the current default endpoint (unless it is the one already bound)
@@ -372,5 +429,24 @@ fn device_id(device: &IMMDevice) -> String {
             id
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_audio_control_enqueues_step_and_mute_nonblocking() {
+        let (tx, rx) = mpsc::channel();
+        let ctrl = AudioControl { tx };
+        ctrl.step_volume(true);
+        ctrl.step_volume(false);
+        ctrl.toggle_mute();
+
+        assert!(matches!(rx.try_recv(), Ok(Msg::StepVolume(true))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::StepVolume(false))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::ToggleMute)));
+        assert!(rx.try_recv().is_err());
     }
 }

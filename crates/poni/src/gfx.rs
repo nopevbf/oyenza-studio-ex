@@ -708,10 +708,8 @@ pub fn scale_about(p: Point, s: f32) -> Matrix3x2 {
     Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: p.x * (1.0 - s), M32: p.y * (1.0 - s) }
 }
 
-/// Text layouts are cached by everything that shapes them (not colour).
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct LayoutKey {
-    text: String,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LayoutStyleKey {
     size: u32,
     weight: Weight,
     wrap: bool,
@@ -721,6 +719,103 @@ struct LayoutKey {
     line: u32,
     w: u32,
     h: u32,
+}
+
+trait LayoutLookup {
+    fn key_parts(&self) -> (&str, LayoutStyleKey);
+}
+
+/// Text layouts are cached by everything that shapes them (not colour).
+#[derive(Clone, PartialEq, Eq)]
+struct LayoutKey {
+    text: String,
+    style: LayoutStyleKey,
+}
+
+#[derive(Clone, Copy)]
+struct LayoutKeyRef<'a> {
+    text: &'a str,
+    style: LayoutStyleKey,
+}
+
+impl LayoutLookup for LayoutKey {
+    #[inline]
+    fn key_parts(&self) -> (&str, LayoutStyleKey) {
+        (&self.text, self.style)
+    }
+}
+
+impl LayoutLookup for LayoutKeyRef<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, LayoutStyleKey) {
+        (self.text, self.style)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn LayoutLookup + 'a> for LayoutKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn LayoutLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn LayoutLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn LayoutLookup + '_ {}
+
+impl std::hash::Hash for dyn LayoutLookup + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl std::hash::Hash for LayoutKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct NotchKey {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    shoulder: u32,
+    has_border: bool,
+}
+
+impl NotchKey {
+    #[inline]
+    fn new(body: Rect, radius: f32, shoulder: f32, has_border: bool) -> Self {
+        Self {
+            x: body.x.to_bits(),
+            y: body.y.to_bits(),
+            w: body.w.to_bits(),
+            h: body.h.to_bits(),
+            radius: radius.to_bits(),
+            shoulder: shoulder.to_bits(),
+            has_border,
+        }
+    }
+
+    #[inline]
+    fn same_shape(&self, other: &Self) -> bool {
+        self.x == other.x
+            && self.y == other.y
+            && self.w == other.w
+            && self.h == other.h
+            && self.radius == other.radius
+            && self.shoulder == other.shoulder
+    }
 }
 
 const PREMUL_BGRA: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
@@ -763,8 +858,9 @@ pub struct Gfx {
     formats: HashMap<(u32, Weight, bool), IDWriteTextFormat>,
     /// Text layouts with the frame they were last used in.
     layouts: HashMap<LayoutKey, (IDWriteTextLayout, u64)>,
-    bitmaps: HashMap<u64, ID2D1Bitmap>,
-    icon_geoms: HashMap<Icon, Vec<(ID2D1PathGeometry, bool)>>,
+    bitmaps: HashMap<u64, ID2D1BitmapBrush>,
+    icon_geoms: HashMap<Icon, std::rc::Rc<[(ID2D1PathGeometry, bool)]>>,
+    notch_cache: Option<(NotchKey, ID2D1PathGeometry, Option<ID2D1PathGeometry>)>,
     /// Bitmaps used during the current frame (others are evicted at `end`).
     used_bitmaps: Vec<u64>,
     /// Whether each pushed shape mask really pushed a layer (to balance pops).
@@ -923,6 +1019,7 @@ impl Gfx {
                 layouts: HashMap::new(),
                 bitmaps: HashMap::new(),
                 icon_geoms: HashMap::new(),
+                notch_cache: None,
                 used_bitmaps: Vec::new(),
                 mask_stack: Vec::new(),
                 layers: Vec::new(),
@@ -1377,6 +1474,9 @@ impl Gfx {
             Some(p) if !self.soft_full => px_union(area(p), area(mask)),
             _ => full,
         };
+        let notch_geo = mask
+            .notch
+            .and_then(|(body, radius, shoulder)| self.notch_geometries(body, radius, shoulder, false).ok().map(|(g, _)| g));
         unsafe {
             self.soft.begin(w, h, self.dpi)?;
             let rt = &self.soft.rt;
@@ -1387,10 +1487,8 @@ impl Gfx {
             if let Some(r) = mask.rect {
                 rt.FillRectangle(&rectf(r), &self.mask_brush);
             }
-            if let Some((body, radius, shoulder)) = mask.notch {
-                if let Ok(geo) = self.path_geometry(&notch_segments(body, radius, shoulder), true) {
-                    rt.FillGeometry(&geo, &self.mask_brush, None);
-                }
+            if let Some(geo) = &notch_geo {
+                rt.FillGeometry(geo, &self.mask_brush, None);
             }
             if let Some((body, radius)) = mask.pill {
                 if let Ok(geo) = self.path_geometry(&crate::pill::shape::segments(body, radius), true) {
@@ -1454,8 +1552,7 @@ impl Gfx {
     /// string every frame would be most of the frame's CPU time.
     fn layout(&mut self, s: &str, st: &TextStyle, w: f32, h: f32) -> Result<IDWriteTextLayout> {
         let (w, h) = (w.max(1.0), h.max(1.0));
-        let key = LayoutKey {
-            text: s.to_string(),
+        let style = LayoutStyleKey {
             size: st.size.to_bits(),
             weight: st.weight,
             wrap: st.wrap,
@@ -1467,7 +1564,8 @@ impl Gfx {
             h: h.to_bits(),
         };
         let frame = self.frame_no;
-        if let Some((l, used)) = self.layouts.get_mut(&key) {
+        let key_ref = LayoutKeyRef { text: s, style };
+        if let Some((l, used)) = self.layouts.get_mut(&key_ref as &dyn LayoutLookup) {
             *used = frame;
             return Ok(l.clone());
         }
@@ -1491,17 +1589,18 @@ impl Gfx {
             }
             layout
         };
+        let key = LayoutKey { text: s.to_string(), style };
         self.layouts.insert(key, (layout.clone(), frame));
         Ok(layout)
     }
 
-    fn bitmap_for(&mut self, img: &Image) -> Result<ID2D1Bitmap> {
+    fn bitmap_for(&mut self, img: &Image) -> Result<ID2D1BitmapBrush> {
         self.used_bitmaps.push(img.id);
         if let Some(b) = self.bitmaps.get(&img.id) {
             return Ok(b.clone());
         }
-        let bmp = unsafe {
-            self.main.CreateBitmap(
+        let brush = unsafe {
+            let bmp = self.main.CreateBitmap(
                 D2D_SIZE_U { width: img.width, height: img.height },
                 Some(img.pixels.as_ptr() as *const c_void),
                 img.width * 4,
@@ -1510,10 +1609,16 @@ impl Gfx {
                     dpiX: 96.0,
                     dpiY: 96.0,
                 },
-            )?
+            )?;
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            self.main.CreateBitmapBrush(&bmp, Some(&props), None)?
         };
-        self.bitmaps.insert(img.id, bmp.clone());
-        Ok(bmp)
+        self.bitmaps.insert(img.id, brush.clone());
+        Ok(brush)
     }
 
     /// Build Direct2D geometry from parsed SVG segments.
@@ -1587,7 +1692,7 @@ impl Gfx {
         }
     }
 
-    fn icon_geometry(&mut self, icon: Icon) -> Vec<(ID2D1PathGeometry, bool)> {
+    fn icon_geometry(&mut self, icon: Icon) -> std::rc::Rc<[(ID2D1PathGeometry, bool)]> {
         if let Some(g) = self.icon_geoms.get(&icon) {
             return g.clone();
         }
@@ -1601,8 +1706,54 @@ impl Gfx {
                 Err(e) => crate::pwarn!("icon {icon:?} path parse failed: {}", e.0),
             }
         }
-        self.icon_geoms.insert(icon, out.clone());
-        out
+        let rc: std::rc::Rc<[(ID2D1PathGeometry, bool)]> = out.into();
+        self.icon_geoms.insert(icon, rc.clone());
+        rc
+    }
+
+    fn notch_geometries(
+        &mut self,
+        body: Rect,
+        radius: f32,
+        shoulder: f32,
+        need_border: bool,
+    ) -> Result<(ID2D1PathGeometry, Option<ID2D1PathGeometry>)> {
+        let want = NotchKey::new(body, radius, shoulder, need_border);
+        if let Some((cached_key, fill_geo, border_geo)) = &self.notch_cache {
+            if cached_key.same_shape(&want) && (!need_border || border_geo.is_some()) {
+                return Ok((fill_geo.clone(), if need_border { border_geo.clone() } else { None }));
+            }
+        }
+        let fill_geo = if let Some((cached_key, fill_geo, _)) = &self.notch_cache {
+            if cached_key.same_shape(&want) {
+                fill_geo.clone()
+            } else {
+                self.path_geometry(&notch_segments(body, radius, shoulder), true)?
+            }
+        } else {
+            self.path_geometry(&notch_segments(body, radius, shoulder), true)?
+        };
+        let border_geo = if need_border {
+            // Stroke only the sides and bottom: stroking the closing top segment
+            // or the shoulders leaves a grey seam against the screen edge.
+            let s = shoulder.max(0.0);
+            let r = radius.min(body.h).min(body.w / 2.0).max(0.0);
+            let (x0, x1, y1) = (body.x, body.right(), body.bottom());
+            let top = s.min(body.h);
+            let segs = [
+                Seg::MoveTo(x0, top),
+                Seg::LineTo(x0, (y1 - r).max(top)),
+                Seg::ArcTo(r, r, 0.0, false, false, x0 + r, y1),
+                Seg::LineTo(x1 - r, y1),
+                Seg::ArcTo(r, r, 0.0, false, false, x1, (y1 - r).max(top)),
+                Seg::LineTo(x1, top),
+            ];
+            Some(self.path_geometry(&segs, false)?)
+        } else {
+            None
+        };
+        self.notch_cache = Some((want, fill_geo.clone(), border_geo.clone()));
+        Ok((fill_geo, border_geo))
     }
 
     /// The gradient brushes [`Canvas::rrect_shadow`] fills with for `stops`
@@ -1843,23 +1994,14 @@ impl<'a> Canvas<'a> {
     /// "shoulders" flaring into the top edge and rounded bottom corners.
     /// `body` is the main rectangle; shoulders extend `shoulder` DIPs outside it.
     pub fn notch(&mut self, body: Rect, radius: f32, shoulder: f32, fill: Color, border: Option<Color>) {
-        self.path(&notch_segments(body, radius, shoulder), Some(fill), None);
-        if let Some(b) = border {
-            // Stroke only the sides and bottom: stroking the closing top segment
-            // or the shoulders leaves a grey seam against the screen edge.
-            let s = shoulder.max(0.0);
-            let r = radius.min(body.h).min(body.w / 2.0).max(0.0);
-            let (x0, x1, y1) = (body.x, body.right(), body.bottom());
-            let top = s.min(body.h);
-            let segs = [
-                Seg::MoveTo(x0, top),
-                Seg::LineTo(x0, (y1 - r).max(top)),
-                Seg::ArcTo(r, r, 0.0, false, false, x0 + r, y1),
-                Seg::LineTo(x1 - r, y1),
-                Seg::ArcTo(r, r, 0.0, false, false, x1, (y1 - r).max(top)),
-                Seg::LineTo(x1, top),
-            ];
-            self.path(&segs, None, Some((b, 1.0)));
+        let Ok((fill_geo, border_geo)) = self.g.notch_geometries(body, radius, shoulder, border.is_some()) else { return };
+        self.set_brush(fill);
+        unsafe {
+            self.g.rt.FillGeometry(&fill_geo, &self.g.brush, None);
+            if let (Some(b), Some(bg)) = (border, border_geo.as_ref()) {
+                self.set_brush(b);
+                self.g.rt.DrawGeometry(bg, &self.g.brush, 1.0, &self.g.round_stroke);
+            }
         }
     }
 
@@ -1958,14 +2100,8 @@ impl<'a> Canvas<'a> {
         if img.width == 0 || img.height == 0 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        let Ok(bmp) = self.g.bitmap_for(img) else { return };
+        let Ok(brush) = self.g.bitmap_for(img) else { return };
         unsafe {
-            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
-                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            };
-            let Ok(brush) = self.g.rt.CreateBitmapBrush(&bmp, Some(&props), None) else { return };
             // Bitmaps are created at 96 DPI so their DIP size equals pixel size.
             let (iw, ih) = (img.width as f32, img.height as f32);
             let s = (r.w / iw).max(r.h / ih);
@@ -1995,7 +2131,7 @@ impl<'a> Canvas<'a> {
             self.g.rt.GetTransform(&mut prev);
             let m = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: ox, M32: oy };
             self.g.rt.SetTransform(&(m * prev));
-            for (geo, fill) in &geoms {
+            for (geo, fill) in geoms.iter() {
                 if *fill {
                     self.g.rt.FillGeometry(geo, &self.g.brush, None);
                 } else {
@@ -2196,5 +2332,78 @@ mod tests {
         let strip = Rect::new(100.0, 0.0, 150.0, 5.0);
         let h = HitMask { rect: None, notch: Some((strip, 2.5, 9.0)), pill: None };
         assert!(h.contains(pt(99.0, 0.5)) && !h.contains(pt(99.0, 5.5)));
+    }
+
+    #[test]
+    fn test_layout_lookup_key_hash_and_eq_parity() {
+        use std::hash::{Hash, Hasher};
+
+        fn hash_of<T: Hash + ?Sized>(v: &T) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        }
+
+        let base_style = LayoutStyleKey {
+            size: 13.0_f32.to_bits(),
+            weight: Weight::Semibold,
+            wrap: true,
+            align: Align::Center,
+            vcenter: false,
+            tabular: true,
+            line: 18.0_f32.to_bits(),
+            w: 240.0_f32.to_bits(),
+            h: 44.0_f32.to_bits(),
+        };
+
+        let mut map: HashMap<LayoutKey, usize> = HashMap::new();
+        let samples = ["", "Oyenza Studio 144Hz", "日本語テキスト歌詞 🎵"];
+        for (idx, &s) in samples.iter().enumerate() {
+            let owned = LayoutKey { text: s.to_string(), style: base_style };
+            let borrowed = LayoutKeyRef { text: s, style: base_style };
+            assert_eq!(hash_of(&owned), hash_of(&borrowed as &dyn LayoutLookup));
+            assert!((&owned as &dyn LayoutLookup) == (&borrowed as &dyn LayoutLookup));
+            map.insert(owned, idx + 10);
+
+            let hit = map.get_mut(&borrowed as &dyn LayoutLookup);
+            assert_eq!(hit.copied(), Some(idx + 10));
+        }
+
+        // Setiap variasi gaya atau teks harus miss terhadap entry yang ada.
+        let different_styles = [
+            LayoutStyleKey { size: 14.0_f32.to_bits(), ..base_style },
+            LayoutStyleKey { weight: Weight::Bold, ..base_style },
+            LayoutStyleKey { wrap: false, ..base_style },
+            LayoutStyleKey { align: Align::Right, ..base_style },
+            LayoutStyleKey { vcenter: true, ..base_style },
+            LayoutStyleKey { tabular: false, ..base_style },
+            LayoutStyleKey { line: 20.0_f32.to_bits(), ..base_style },
+            LayoutStyleKey { w: 240.5_f32.to_bits(), ..base_style },
+            LayoutStyleKey { h: 44.5_f32.to_bits(), ..base_style },
+        ];
+        for diff in different_styles {
+            let miss = LayoutKeyRef { text: "Oyenza Studio 144Hz", style: diff };
+            assert!(map.get_mut(&miss as &dyn LayoutLookup).is_none());
+        }
+        let text_miss = LayoutKeyRef { text: "Oyenza Studio 120Hz", style: base_style };
+        assert!(map.get_mut(&text_miss as &dyn LayoutLookup).is_none());
+    }
+
+    #[test]
+    fn test_notch_cache_key_bit_exact() {
+        let b1 = Rect::new(100.0, 0.0, 220.0, 34.0);
+        let k_fill = NotchKey::new(b1, 14.0, 9.0, false);
+        let k_same = NotchKey::new(b1, 14.0, 9.0, false);
+        let k_border = NotchKey::new(b1, 14.0, 9.0, true);
+        let k_subpx = NotchKey::new(Rect::new(100.01, 0.0, 220.0, 34.0), 14.0, 9.0, false);
+        let k_radius = NotchKey::new(b1, 14.05, 9.0, false);
+        let k_shoulder = NotchKey::new(b1, 14.0, 9.5, false);
+
+        assert_eq!(k_fill, k_same);
+        assert!(k_fill.same_shape(&k_border));
+        assert_ne!(k_fill, k_border);
+        assert!(!k_fill.same_shape(&k_subpx));
+        assert!(!k_fill.same_shape(&k_radius));
+        assert!(!k_fill.same_shape(&k_shoulder));
     }
 }

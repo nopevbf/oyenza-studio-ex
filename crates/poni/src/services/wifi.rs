@@ -184,6 +184,28 @@ pub fn transition_event(last: &Option<(String, bool)>, curr: &Option<(String, bo
     None
 }
 
+/// Wait `settle` while draining any burst of `Msg::Changed`. Returns `false`
+/// immediately if `Msg::Stop` arrives or the channel closes.
+fn wait_wifi_settle(rx: &Receiver<Msg>, settle: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + settle;
+    loop {
+        while let Ok(m) = rx.try_recv() {
+            if matches!(m, Msg::Stop) {
+                return false;
+            }
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return true;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Ok(Msg::Changed) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => return true,
+        }
+    }
+}
+
 /// Worker thread: reads connection state and dispatches AppEvent::Wifi.
 fn worker(handle: HANDLE, rx: Receiver<Msg>, sink: EventSink) {
     // Initial state check is silent: existing connection is recorded so startup
@@ -194,8 +216,11 @@ fn worker(handle: HANDLE, rx: Receiver<Msg>, sink: EventSink) {
         match rx.recv() {
             Ok(Msg::Stop) | Err(_) => break,
             Ok(Msg::Changed) => {
-                // Brief pause so Windows finishes updating the connection state.
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                // Brief pause so Windows finishes updating the connection state,
+                // coalescing bursts and aborting immediately on Stop.
+                if !wait_wifi_settle(&rx, std::time::Duration::from_millis(150)) {
+                    break;
+                }
                 let curr = query_connection(handle);
                 if let Some(ev) = transition_event(&last_state, &curr, false) {
                     sink.send(ev);
@@ -287,6 +312,28 @@ mod tests {
         let curr = Some(("Office_5G".to_string(), true));
         let ev = transition_event(&last, &curr, false);
         assert!(ev.is_none(), "No event should be emitted when connection state has not changed");
+    }
+
+    #[test]
+    fn test_wait_wifi_settle_merges_burst_and_stops_immediately() {
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..8 {
+            tx.send(Msg::Changed).unwrap();
+        }
+        assert!(wait_wifi_settle(&rx, Duration::from_millis(40)));
+        assert!(rx.try_recv().is_err(), "burst event Wi-Fi harus terkuras menjadi satu");
+
+        let (tx2, rx2) = mpsc::channel();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = tx2.send(Msg::Stop);
+        });
+        let started = Instant::now();
+        assert!(!wait_wifi_settle(&rx2, Duration::from_millis(1500)));
+        assert!(started.elapsed() < Duration::from_millis(250), "Msg::Stop harus menghentikan settle seketika");
+        h.join().unwrap();
     }
 }
 
