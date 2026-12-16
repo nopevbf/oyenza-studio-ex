@@ -1,19 +1,37 @@
 {
   "repo": "nopevbf/oyenza-studio-ex",
-  "checked_at": "2026-12-16T01:36:05Z",
+  "checked_at": "2026-12-16T12:53:58Z",
   "since": "2026-10-28",
-  "downloads": 38,
-  "github_count": 38,
+  "downloads": 44,
+  "github_count": 44,
   "ci_count": 0,
-  "last_7_days": 0,
+  "last_7_days": 6,
   "latest": {
-    "release": "v1.3.0",
-    "downloads": 8
+    "release": "v1.3.2",
+    "downloads": 6
   },
   "stars": 0,
   "forks": 1,
   "watchers": 0,
   "releases": [
+    {
+      "release": "v1.3.2",
+      "published": "2026-12-16T07:58:44Z",
+      "downloads": 6,
+      "github_count": 6,
+      "ci_count": 0,
+      "files": {
+        "Oyen-Poni-Mac.dmg": 0,
+        "Oyen-Poni-Setup.exe": 1,
+        "Oyenza-Studio-1.3.2-mac.dmg": 0,
+        "Oyenza-Studio-1.3.2-portable.zip": 1,
+        "Oyenza-Studio-1.3.2-test-copy.zip": 1,
+        "Oyenza-Studio-1.3.2.msix": 2,
+        "Oyenza-Studio-Mac.dmg": 0,
+        "Oyenza-Studio-Setup-1.3.2.exe": 1,
+        "Oyenza-Studio-Setup.exe": 0
+      }
+    },
     {
       "release": "v1.3.0",
       "published": "2026-11-05T13:35:09Z",
@@ -336,7 +354,7 @@
     },
     {
       "date": "2026-12-16",
-      "downloads": 0
+      "downloads": 6
     }
   ]
 }
