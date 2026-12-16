@@ -58,7 +58,7 @@ mod tests {
     }
 
     #[test]
-    fn test_version_is_1_3_1() {
-        assert_eq!(VERSION, "1.3.1");
+    fn test_version_is_1_3_2() {
+        assert_eq!(VERSION, "1.3.2");
     }
 }

@@ -6,33 +6,29 @@
 > Biar berkah dan adil, **tetap dukung developer aslinya (Luca Cadalora)** ya! Mampir ke repo resminya, kasih bintang (⭐), atau cobain rilis vanilla-nya di sini:
 > 👉 **Upstream Repository:** [**github.com/lucacadalora/oyenza-studio**](https://github.com/lucacadalora/oyenza-studio)
 > 
-> 📌 **Versi ini berbasis pada upstream `v0.2.19`** (commit [`aa0d1d4`](https://github.com/lucacadalora/oyenza-studio/commit/aa0d1d4aa0fdf051a483831cb4e309d84c517c45)) — versi fork ini dinamain **v1.3.1**, berisi patch & fitur tambahan di atas vanilla release tersebut.
+> 📌 **Versi ini berbasis pada upstream `v0.2.19`** (commit [`aa0d1d4`](https://github.com/lucacadalora/oyenza-studio/commit/aa0d1d4aa0fdf051a483831cb4e309d84c517c45)) — versi fork ini dinamain **v1.3.2**, berisi patch, optimalisasi performa & fitur tambahan di atas vanilla release tersebut.
 > 
 > ---
 > 
-> > > ### ✨ Apa Aja yang Baru di Versi Ini? (v1.3.1)
-> Di versi **v1.3.1** ini menghadirkan perbaikan overlay Dynamic Island saat mode layar penuh (full-screen) serta pengaktifan HUD bawaan:
-> - 🎮 **Perbaikan Tampilan HUD di Mode Full-Screen (Baru di v1.3.1)**:
->   - Memperbaiki masalah overlay HUD Dynamic Island Oyen (Volume naik/turun, Mute, dan Brightness) yang sebelumnya tidak muncul saat berada di mode full-screen (game, YouTube full-screen F11, maupun video player).
->   - Menambahkan mekanisme penyingkapan jendela sementara (`SW_SHOWNOACTIVATE`) dengan penarikan ke layer paling atas (`raise_topmost`), dan jendela otomatis kembali tersembunyi hening (`SW_HIDE` / 0 CPU cycle) setelah 1.6 detik masa tayang HUD berakhir sesuai prinsip efisiensi Ponytail.
-> - ⚙️ **Pengaturan HUD di Full-Screen Aktif Secara Default (Baru di v1.3.1)**:
->   - Pengaturan `hud_in_fullscreen` ("Show HUD in full-screen games") kini bernilai bawaan `true` (*enabled by default*), sehingga pengguna langsung menikmati umpan balik visual HUD saat mengatur volume atau kecerahan layar tanpa perlu menyalakan toggle manual terlebih dahulu.
+> > > ### ✨ Apa Aja yang Baru di Versi Ini? (v1.3.2)
+> Di versi **v1.3.2** ini menghadirkan optimalisasi besar pada efisiensi CPU, memori, handle kernel, serta rendering agar Oyenza Studio makin ringan berjalan seharian:
+> - 📡 **Watcher Konektivitas & Wi-Fi Event-Driven**: Mengganti polling buta Bluetooth PnP dengan notifikasi Windows (`CM_Register_Notification`) lengkap dengan jeda otomatis saat *lock/display-off/battery saver*, *burst coalescing* pada Ethernet & Wi-Fi, serta *reuse* buffer UTF-16 tanpa alokasi berulang.
+> - ⚡ **Zero Idle Threads & Handle Hygiene (OSD, Brightness & Toast)**: Menutup kebocoran 2 kernel handle pada `OsdSuppressService` lewat wrapper RAII, memindahkan kontrol volume/kecerahan dari keyboard hook ke dispatch worker non-blocking (`0` thread saat idle untuk brightness), membuat supresi toast *lazy* & idempoten lewat `ntdll.dll`, serta melepaskan keyboard hook sepenuhnya jika kedua opsi supresi mati.
+> - 🛡️ **PrivacyService & Idle Loop Lebih Ringan**: `PrivacyService` kini berhenti polling saat layar mati/terkunci dan hanya start jika `privacy_indicator` aktif, melakukan *reuse* enumerator WASAPI & pembersihan sesi kedaluwarsa, memakai snapshot proses 1× malas dengan perbandingan UTF-16 tanpa alokasi `String`, membatasi evaluasi kalender per detik, serta menghormati Battery Saver pada animasi mata & aktivitas.
+> - 🎨 **Caching Hot-Path Direct2D**: Menambahkan lookup cache tata letak teks tanpa alokasi `String` (`LayoutLookup`), berbagi geometri ikon via `Rc`, cache `ID2D1BitmapBrush`, dan cache geometri *notch* sekali hitung.
 > 
 > ---
 > 
 > <details>
-> <summary>📦 <b>Lihat Pembaruan Versi Sebelumnya (v1.3.0) & Versi Terdahulu</b></summary>
+> <summary>📦 <b>Lihat Pembaruan Versi Sebelumnya (v1.3.1) & Versi Terdahulu</b></summary>
 > 
-> #### 🌟 Fitur Baru di v1.3.0:
-> - 🔇 **Supresi OSD Volume & Kecerahan Bawaan Windows**: Meniadakan flyout OSD standar Windows yang mengganggu saat menekan tombol volume keyboard atau hotkey kecerahan, digantikan langsung oleh Volume HUD & Brightness HUD Island Oyenza secara mulus dan elegan.
-> - ☀️ **Komponen Brightness HUD Baru**: Menghadirkan indikator kecerahan layar baru di Island Oyenza dengan ikon matahari (`Icon::Sun`), animasi gliding, dan persentase numerik. Mendukung layar internal laptop (WMI/ACPI) maupun monitor eksternal (DDC/CI via DXVA2) dengan worker thread non-blocking (*Rule 1*).
-> - 🔕 **Supresi Toast Banner Notifikasi Windows (WhatsApp, dll)**: Membungkam pop-up banner toast melayang di pojok kanan bawah layar Windows agar tidak muncul ganda, namun seluruh pesan tetap tersimpan rapi di Action Center / Notification Center history Windows.
-> - 🎛️ **Mode "Idle Look Only" di Menu Appearance**: Saklar baru di menu pengaturan Appearance untuk membungkam seluruh notifikasi/banner internal Oyenza (musik/Spotify, event kalender, adzan/sholat, download, dll) sehingga Island terkunci hening dalam mode *idle look*.
-> - 🛡️ **Fail-Safe Transient State & UIPI Resilience**: Seluruh mekanisme supresi berjalan tanpa meminta hak Administrator (UAC) dan otomatis dipulihkan (*restored*) saat Oyenza Studio ditutup (*Rule 2*). Kompatibel terhadap jendela elevated Administrator (Task Manager dll) tanpa glitch (*Rule 3*).
+> #### 🌟 Fitur Baru di v1.3.1:
+> - 🎮 **Perbaikan Tampilan HUD di Mode Full-Screen**: Memperbaiki overlay HUD Dynamic Island (Volume, Mute, dan Brightness) agar tampil rapi di atas aplikasi/game layar penuh (YouTube F11, media player, maupun game), dengan penyingkapan sementara (`SW_SHOWNOACTIVATE` + `raise_topmost`) yang otomatis kembali hening (`SW_HIDE`) setelah 1.6 detik.
+> - ⚙️ **Pengaturan HUD di Full-Screen Aktif Secara Default**: Pengaturan `hud_in_fullscreen` bernilai bawaan `true` sehingga HUD volume/kecerahan di mode layar penuh langsung aktif tanpa perlu toggle manual.
 > 
 > ---
 > 
-> ℹ️ *Versi ini juga sudah mencakup seluruh perbaikan, fitur, serta optimalisasi dari versi-versi sebelumnya (v1.2.x, v1.1.0, dan upstream v0.2.x).*
+> ℹ️ *Versi ini juga sudah mencakup seluruh perbaikan, fitur, serta optimalisasi dari versi-versi sebelumnya (v1.3.0, v1.2.x, v1.1.0, dan upstream v0.2.x).*
 > 
 > </details>
 > 
