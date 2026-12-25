@@ -2,7 +2,7 @@
 
 <h1 align="center">45 downloads</h1>
 
-<p align="center">of Oyenza Studio for Windows, from GitHub since 28 Oct 2026<br>Latest release, 1.3.2: <b>7</b> · Last 7 days: <b>1</b> · <b>0</b> stars on GitHub</p>
+<p align="center">of Oyenza Studio for Windows, from GitHub since 28 Oct 2026<br>Latest release, 1.3.2: <b>7</b> · Last 7 days: <b>0</b> · <b>0</b> stars on GitHub</p>
 
 <p align="center"><img src="downloads.svg" width="820" alt="Bar chart of downloads per release: 1.3.2 7, 1.3.0 8, 1.2.4 7, 1.2.3 4, 1.2.2 4, 1.2.1 4, 1.2.0 4, 1.1.0 4, 0.2.14 3; and per day, for the last 30 days"></p>
 
@@ -26,6 +26,7 @@
 | Day | Downloads |
 | --- | --: |
 | Today | 0 |
+| 24 Dec 2026 | 0 |
 | 23 Dec 2026 | 0 |
 | 22 Dec 2026 | 0 |
 | 21 Dec 2026 | 0 |
@@ -54,7 +55,6 @@
 | 28 Nov 2026 | 0 |
 | 27 Nov 2026 | 0 |
 | 26 Nov 2026 | 0 |
-| 25 Nov 2026 | 0 |
 
 Every day since 29 Oct 2026: [downloads.csv](data/downloads.csv).
 
@@ -74,4 +74,4 @@ Every day since 29 Oct 2026: [downloads.csv](data/downloads.csv).
 
 </details>
 
-<sub>Updated 24 Dec 2026, 03:43 UTC by [Download stats](https://github.com/nopevbf/oyenza-studio-ex/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
+<sub>Updated 25 Dec 2026, 03:24 UTC by [Download stats](https://github.com/nopevbf/oyenza-studio-ex/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
